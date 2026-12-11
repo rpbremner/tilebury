@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Tilebury: a tiny city sandbox</title>
+  <meta name="description" content="Tilebury is a small isometric city-building sandbox that runs in your browser. Lay roads, place homes, shops and workplaces, and shape the landscape.">
+  <meta name="theme-color" content="#16202c">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 6 60 20 32 34 4 20z' fill='%238dc55d'/%3E%3Cpath d='M4 20v24l28 14V34z' fill='%23a3825c'/%3E%3Cpath d='M60 20v24L32 58V34z' fill='%23856849'/%3E%3Cpath d='M24 18l9-4.5 9 4.5v8l-9 4.5-9-4.5z' fill='%23f3e7d3'/%3E%3Cpath d='M22 18l11-8 11 8-11 5.5z' fill='%23b4554b'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <canvas id="view" aria-label="City map"></canvas>
+
+  <div id="hud">
+    <div class="panel" id="cityPanel">
+      <div id="cityName">Tilebury</div>
+      <div id="cityDate"><span id="cityDateText"></span><span id="cityClock"></span></div>
+    </div>
+    <div class="panel" id="statsPanel">
+      <div class="stat" id="stPop" title="Population"><span>0</span></div>
+      <div class="stat" id="stJobs" title="Jobs filled / jobs available"><span>0 / 0</span></div>
+      <div class="stat" id="stHappy" title="Average happiness of residents"><span>&ndash;</span></div>
+      <div class="stat" id="stFunds" title="Funds"><span>&infin;</span><small id="stNet"></small></div>
+    </div>
+    <div class="panel" id="rciPanel" title="Demand. R: homes, C: shops and offices, I: factories. Bars above the line mean the town wants more.">
+      <div class="rci"><div class="bar"><i id="rciR"></i></div><b>R</b></div>
+      <div class="rci"><div class="bar"><i id="rciC"></i></div><b>C</b></div>
+      <div class="rci"><div class="bar"><i id="rciI"></i></div><b>I</b></div>
+    </div>
+  </div>
+
+  <div id="controls" class="panel">
+    <div id="speedButtons"></div>
+    <span class="sep"></span>
+    <button type="button" class="icon-btn" id="btnUndo" title="Undo (Ctrl+Z)" aria-label="Undo"></button>
+    <button type="button" class="icon-btn" id="btnRedo" title="Redo (Ctrl+Y)" aria-label="Redo"></button>
+    <span class="sep"></span>
+    <button type="button" class="icon-btn" id="btnMenu" title="Menu" aria-label="Menu" aria-haspopup="true" aria-expanded="false"></button>
+  </div>
+  <div id="menu" class="panel hidden"></div>
+
+  <div id="toolHint" class="panel"></div>
+  <div id="toolbar" class="panel" role="toolbar" aria-label="Tools"></div>
+  <div id="tooltip" class="hidden" role="tooltip"></div>
+  <div id="cursorLabel" class="hidden"></div>
+  <aside id="inspector" class="panel hidden" aria-live="polite"></aside>
+  <div id="minimapPanel" class="panel"><canvas id="minimap" aria-label="Minimap: click to jump"></canvas></div>
+  <div id="toasts" aria-live="polite"></div>
+  <div id="modal" class="hidden"><div class="dialog panel" id="dialog" role="dialog" aria-modal="true"></div></div>
+
+  <noscript><div class="noscript">Tilebury needs JavaScript to run.</div></noscript>
+
+  <script src="js/util.js" defer></script>
+  <script src="js/config.js" defer></script>
+  <script src="js/world.js" defer></script>
+  <script src="js/sprites.js" defer></script>
+  <script src="js/render.js" defer></script>
+  <script src="js/sim.js" defer></script>
+  <script src="js/agents.js" defer></script>
+  <script src="js/audio.js" defer></script>
+  <script src="js/input.js" defer></script>
+  <script src="js/ui.js" defer></script>
+  <script src="js/main.js" defer></script>
+</body>
+</html>
