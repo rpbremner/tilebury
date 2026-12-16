@@ -39,6 +39,10 @@ const MIN_ZOOM = 10, MAX_ZOOM = 150;
 const SUN_DIR = [-0.5 / 1.1874, 0.4 / 1.1874, 1 / 1.1874];
 const SHADE_LEVELS = 16;   // shading steps per land colour; index 8 is flat ground
 const GROUND_CHUNK = 32;  // view tiles per side of a block of cached ground outlines
+const GROUND_TILE = 512;  // device pixels per side of a cached image tile of the ground
+const GROUND_BUDGET = 2;  // ground tiles drawn ahead of need per frame (new zoom, night, panning)
+const OVERLAY_BUDGET = 4; // data-view tiles brought up to date per frame
+const NIGHT_FULL = Math.round(NIGHT_MIX * 64) / 64;  // night tint at full night, as render() rounds it
 
 function easeOutBack(t) {
   const c1 = 1.70158, c3 = c1 + 1;
@@ -65,9 +69,16 @@ class Renderer {
     this.landStyles = [];         // land fill colours by colour and shading key, for the current tint
     this.partStyle = { mix: -1, dust: '', soot: '', smoke: '' };
     this.landCache = null;
+    this.landOrder = null;        // shape slots of the land being drawn, sorted by key
     this.staticCache = null;
-    this.overlayCache = null;
+    this.overlayTiles = null;     // image tiles of the data view's tint (see drawOverlay)
+    this.ground = null;           // image tiles of the ground at the current zoom (see drawGround)
+    this.groundPrev = null;       // tiles at the zoom before, shown scaled until the new ones are drawn
+    this.groundSnap = null;       // the map as the tiles show it, to find what a change touched
+    this.tilePool = [];
+    this.tintSets = [{ tints: new Map(), land: [] }, { tints: new Map(), land: [] }];
     this.frameNo = 0;
+    this.viewNo = 0;              // changes with each frame and each ground tile drawn, for culling
     this.roadList = [];
     this.sliceBuckets = new Map();
     this.carBuckets = new Map();
@@ -270,13 +281,14 @@ class Renderer {
     return sx > -v.T && sx < this.w + v.T && sy > -v.T - v.zk && sy < this.h + v.T + below + this.liftPx;
   }
 
-  visibleRange() {
-    const n = this.N, T = this.zoom, m = T;
+  // View tiles that can show in a w × h (CSS px) area drawn with view v, or null.
+  rangeFor(v, w, h) {
+    const n = this.N, T = v.T, m = T;
     const zTop = LAND_Z + MAX_HEIGHT * HEIGHT_STEP + 0.2, extra = 7.5 * ZK * T;
-    const pts = [[-m, -m, BASE_Z], [this.w + m, -m, BASE_Z], [-m, this.h + m + extra, zTop], [this.w + m, this.h + m + extra, zTop]];
+    const pts = [[-m, -m, BASE_Z], [w + m, -m, BASE_Z], [-m, h + m + extra, zTop], [w + m, h + m + extra, zTop]];
     let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
     for (const [sx, sy, z] of pts) {
-      const U = (sx - this.w / 2) / T + this.camU, V = (sy - this.h / 2) / T + this.camV + z * ZK;
+      const U = (sx - v.ox) / T, V = (sy - v.oy) / T + z * ZK;
       const a = U + 2 * V, b = 2 * V - U;
       a0 = Math.min(a0, a); a1 = Math.max(a1, a); b0 = Math.min(b0, b); b1 = Math.max(b1, b);
     }
@@ -287,33 +299,31 @@ class Renderer {
     return r.a0 <= r.a1 && r.b0 <= r.b1 ? r : null;
   }
 
+  visibleRange() { return this.rangeFor(this.v, this.w, this.h); }
+
   // ---- Frame -----------------------------------------------------------
 
   render(dt) {
     const game = this.game, ctx = this.ctx;
     this.updateCamera(dt);
     this.N = game.world.n;
-    const T = this.zoom;
-    this.v = { T, hw: T / 2, hq: T / 4, zk: ZK * T, ox: this.w / 2 - this.camU * T, oy: this.h / 2 - this.camV * T };
+    const T = this.zoom, d = this.dpr;
+    // The screen origin is kept to whole device pixels, so that ground tiles sit on the pixel grid.
+    const ox = Math.round((this.w / 2 - this.camU * T) * d) / d, oy = Math.round((this.h / 2 - this.camV * T) * d) / d;
+    this.v = { T, hw: T / 2, hq: T / 4, zk: ZK * T, ox, oy };
     this.liftPx = (MAX_HEIGHT * HEIGHT_STEP + LAND_Z) * this.v.zk;
     const night = game.nightFactor();
     const mix = Math.round(NIGHT_MIX * night * 64) / 64;
     if (mix !== this.nightMix) { this.nightMix = mix; this.tints.clear(); this.landStyles.length = 0; }
     this.frameNo++;
+    this.viewNo++;
     this.setScreen();
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
     this.drawSky(night);
     const r = this.visibleRange();
     if (r) {
-      this.drawWalls(r);
-      this.drawWater(r);
-      this.drawShore(r);
-      this.drawLand(r);
-      if (game.settings.grid && !this.hideOverlays) this.drawGrid(r);
-      this.drawRoads(r);
-      this.drawShadows(r, night);
-      this.drawFoundations(r);
+      this.drawGround(r);
       if (!this.hideOverlays) this.drawOverlay(r);
       if (night > 0.05) this.drawStreetLights(night);
       this.drawObjects(r, night);
@@ -351,6 +361,316 @@ class Renderer {
         ctx.fillRect(sx * this.w, sy * this.h, s * 1.3, s * 1.3);
       }
       ctx.globalAlpha = 1;
+    }
+  }
+
+  // ---- Ground image tiles ----------------------------------------------------------
+
+  // The ground changes only with the map, the view rotation and the zoom, yet filling its outlines
+  // takes most of a frame on the GPU. So it is drawn into image tiles of GROUND_TILE device pixels,
+  // which are copied to the screen: a lower layer (the sides of the map block and the water) and
+  // an upper one (shore banks, land, grid lines, roads, shadows and foundations), with the ripples
+  // and foam drawn live between them. A tile is drawn by day and, once needed, at night (tinted,
+  // without shadows), and the two are blended at dusk. After a map change only the tiles around
+  // the change are drawn again. While the zoom changes, the tiles of the zoom before are shown
+  // scaled, and tiles for the new zoom are drawn a few a frame.
+  drawGround(r) {
+    const g = this.groundTiles(), prev = g.temp ? null : this.groundPrev, ctx = this.ctx, v = this.v;
+    const look = Math.min(1, this.nightMix / NIGHT_FULL), want = [look < 1, look > 0];
+    const vis = this.tilesInView(g, true), holes = [], later = [];
+    for (const t of vis) {
+      t.used = this.frameNo;
+      for (let k = 0; k < 2; k++) {
+        if (!want[k] || t.looks[k]) continue;
+        const has = t.looks[0] || t.looks[1];
+        // Nothing to show yet: draw it now, unless the tiles of the zoom before can stand in.
+        if (!has && !(prev && this.coveredBy(prev, this.tileRect(g, t)))) t.looks[k] = this.renderTile(g, t, k);
+        else if (g.temp) t.looks[k] = this.renderTile(g, t, k);
+        else later.push([t, k]);
+      }
+      if (!t.looks[0] && !t.looks[1]) holes.push(t);
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    for (let layer = 0; layer < 2; layer++) {
+      if (holes.length) {
+        ctx.save();
+        ctx.beginPath();
+        for (const t of holes) { const q = this.tileRect(g, t); ctx.rect(q.x, q.y, q.w, q.h); }
+        ctx.clip();
+        for (const t of this.tilesInView(prev, false)) this.blitTile(prev, t, layer, want, look);
+        ctx.restore();
+      }
+      for (const t of vis) this.blitTile(g, t, layer, want, look);
+      if (layer === 0) {
+        this.drawRipples(r);
+        this.drawShore(r, 'foam');
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+    }
+    if (g.temp) { this.freeTiles(g); return; }
+    // Work ahead: tiles still shown scaled or in the other light, nearest the middle first, then
+    // the ring of tiles just off screen, for panning.
+    let budget = GROUND_BUDGET;
+    if (later.length) {
+      const cx = this.w / 2, cy = this.h / 2, s = g.s * v.T;
+      const dist = (t) => Math.abs(v.ox + (t.i + 0.5) * s - cx) + Math.abs(v.oy + (t.j + 0.5) * s - cy);
+      later.sort((p, q) => dist(p[0]) - dist(q[0]));
+      for (const [t, k] of later) {
+        if (budget <= 0) break;
+        if (!t.looks[k]) { t.looks[k] = this.renderTile(g, t, k); budget--; }
+      }
+    }
+    if (budget > 0 && !later.length) {
+      for (const t of this.tilesInView(g, true, 1)) {
+        if (budget <= 0) break;
+        if (t.used === this.frameNo) continue;
+        const k = want[0] ? 0 : 1;
+        if (!t.looks[k] && !t.looks[1 - k]) { t.looks[k] = this.renderTile(g, t, k); t.used = this.frameNo - 1; budget--; }
+      }
+    }
+    if (prev && !holes.length) { this.freeTiles(prev); this.groundPrev = null; }
+    if ((this.frameNo & 15) === 0) this.evictTiles(g, vis, want);
+  }
+
+  // Lets go of the tiles of set c longest out of use, beyond those on screen (vis) and a ring of
+  // tiles around them, and of a light (want) not needed for a couple of seconds.
+  evictTiles(c, vis, want) {
+    let i0 = Infinity, i1 = -Infinity, j0 = Infinity, j1 = -Infinity;
+    for (const t of vis) { i0 = Math.min(i0, t.i); i1 = Math.max(i1, t.i); j0 = Math.min(j0, t.j); j1 = Math.max(j1, t.j); }
+    const keep = vis.length ? (i1 - i0 + 3) * (j1 - j0 + 3) : 0, all = [...c.map.values()];
+    if (want) {
+      for (const t of all) {
+        for (let k = 0; k < 2; k++) if (!want[k] && t.looks[k] && this.frameNo - t.seen[k] > 120) { this.freeLook(t.looks[k]); t.looks[k] = null; }
+      }
+    }
+    if (all.length <= keep) return;
+    all.sort((p, q) => p.used - q.used);
+    for (let k = 0; k < all.length - keep; k++) {
+      if (all[k].used === this.frameNo) break;
+      this.freeLook(all[k].looks[0]);
+      this.freeLook(all[k].looks[1]);
+      c.map.delete(this.tileKey(all[k].i, all[k].j));
+    }
+  }
+
+  // The current set of ground tiles, kept up to date with the map, the view and the zoom.
+  groundTiles() {
+    const world = this.game.world, T = this.v.T, grid = !!this.game.settings.grid && !this.hideOverlays;
+    let g = this.ground;
+    if (!this.groundSnap || this.groundSnap.world !== world) this.groundSnap = this.snapGround(world);
+    else if (this.groundSnap.version !== world.version) {
+      const box = this.diffGround(this.groundSnap, world);
+      if (box && g) {
+        this.dropTiles(g, box);
+        if (this.groundPrev) { this.freeTiles(this.groundPrev); this.groundPrev = null; }
+      }
+    }
+    // A screenshot without the grid lines gets tiles of its own, so the cache is kept.
+    if (g && grid !== g.grid && this.hideOverlays) return Object.assign(this.newTileSet(world, T, grid), { temp: true });
+    if (!g || g.world !== world || g.rot !== this.rot || g.dpr !== this.dpr || g.grid !== grid) {
+      if (g) this.freeTiles(g);
+      if (this.groundPrev) this.freeTiles(this.groundPrev);
+      this.groundPrev = null;
+      g = this.ground = this.newTileSet(world, T, grid);
+    } else if (g.T !== T) {
+      const off = Math.abs(Math.log2(T / g.T));
+      if (this.zoom === this.targetZoom || off > 0.25) {
+        if (this.groundPrev) this.freeTiles(this.groundPrev);
+        this.groundPrev = off <= 1 && g.map.size ? g : null;
+        if (!this.groundPrev) this.freeTiles(g);
+        g = this.ground = this.newTileSet(world, T, grid);
+      }
+    }
+    return g;
+  }
+
+  newTileSet(world, T, grid) {
+    return { world, rot: this.rot, dpr: this.dpr, grid, T, s: GROUND_TILE / (T * this.dpr), map: new Map(), temp: false };
+  }
+
+  tileKey(i, j) { return (i + 32768) * 65536 + (j + 32768); }
+
+  // Tiles of set c on screen (or that far beyond its edges), made as placeholders when missing.
+  tilesInView(c, make, ring) {
+    const out = [];
+    if (!c) return out;
+    const v = this.v, s = c.s * v.T, e = ring || 0;
+    const i0 = Math.floor(-v.ox / s) - e, i1 = Math.floor((this.w - v.ox) / s) + e;
+    const j0 = Math.floor(-v.oy / s) - e, j1 = Math.floor((this.h - v.oy) / s) + e;
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
+        const key = this.tileKey(i, j);
+        let t = c.map.get(key);
+        if (!t && make) c.map.set(key, t = { i, j, looks: [null, null], seen: [0, 0], used: 0 });
+        if (t) out.push(t);
+      }
+    }
+    return out;
+  }
+
+  // Where tile t of set c goes on screen, in whole device pixels, so that tiles meet exactly.
+  tileRect(c, t) {
+    const v = this.v, d = this.dpr, s = c.s * v.T;
+    const x0 = Math.round((v.ox + t.i * s) * d), x1 = Math.round((v.ox + (t.i + 1) * s) * d);
+    const y0 = Math.round((v.oy + t.j * s) * d), y1 = Math.round((v.oy + (t.j + 1) * s) * d);
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  // Whether every tile of set c under device-pixel rectangle q has been drawn.
+  coveredBy(c, q) {
+    const v = this.v, d = this.dpr, s = c.s * v.T;
+    const i0 = Math.floor((q.x / d - v.ox) / s), i1 = Math.floor(((q.x + q.w - 1) / d - v.ox) / s);
+    const j0 = Math.floor((q.y / d - v.oy) / s), j1 = Math.floor(((q.y + q.h - 1) / d - v.oy) / s);
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
+        const t = c.map.get(this.tileKey(i, j));
+        if (!t || (!t.looks[0] && !t.looks[1])) return false;
+      }
+    }
+    return true;
+  }
+
+  // Copies one layer of tile t to the screen: by day, at night, or the two blended at dusk. A
+  // tile drawn in only one light stands in for the other until that is drawn too.
+  blitTile(c, t, layer, want, look) {
+    const l0 = t.looks[0], l1 = t.looks[1];
+    if (!l0 && !l1) return;
+    const ctx = this.ctx, q = this.tileRect(c, t), day = l0 && (want[0] || !l1);
+    if (day) {
+      if (l0[layer]) ctx.drawImage(l0[layer], q.x, q.y, q.w, q.h);
+      t.seen[0] = this.frameNo;
+    }
+    if (l1 && (want[1] || !day)) {
+      if (l1[layer]) {
+        ctx.globalAlpha = day ? look : 1;
+        ctx.drawImage(l1[layer], q.x, q.y, q.w, q.h);
+        ctx.globalAlpha = 1;
+      }
+      t.seen[1] = this.frameNo;
+    }
+  }
+
+  // Draws tile t of set c in daylight (k = 0) or at night (k = 1): [lower layer, upper layer],
+  // either left out when it would be empty.
+  renderTile(c, t, k) {
+    const css = GROUND_TILE / c.dpr, T = c.T;
+    const keep = [this.ctx, this.v, this.w, this.h, this.liftPx, this.nightMix, this.tints, this.landStyles];
+    const v = { T, hw: T / 2, hq: T / 4, zk: ZK * T, ox: -t.i * css, oy: -t.j * css };
+    this.v = v;
+    this.w = this.h = css;
+    this.liftPx = (MAX_HEIGHT * HEIGHT_STEP + LAND_Z) * v.zk;
+    this.nightMix = k ? NIGHT_FULL : 0;
+    this.tints = this.tintSets[k].tints;
+    this.landStyles = this.tintSets[k].land;
+    this.viewNo++;
+    const r = this.rangeFor(v, css, css), out = [null, null];
+    if (r) {
+      const has = this.groundContent(r);
+      if (has.lower) {
+        out[0] = this.tileCanvas();
+        this.ctx = out[0].getContext('2d');
+        this.drawWalls(r);
+        this.drawWater(r);
+      }
+      if (has.upper) {
+        out[1] = this.tileCanvas();
+        this.ctx = out[1].getContext('2d');
+        this.drawShore(r, 'banks');
+        this.drawLand(r);
+        if (c.grid) this.drawGrid(r);
+        this.drawRoads();
+        if (!k) this.drawShadows(r, 0);
+        this.drawFoundations();
+      }
+    }
+    [this.ctx, this.v, this.w, this.h, this.liftPx, this.nightMix, this.tints, this.landStyles] = keep;
+    this.viewNo++;
+    return out;
+  }
+
+  // Which layers a tile showing view range r has anything in.
+  groundContent(r) {
+    const world = this.game.world, N = this.N;
+    let lower = r.a1 >= N - 1 || r.b1 >= N - 1, upper = false;
+    for (let b = r.b0; b <= r.b1 && !(lower && upper); b++) {
+      for (let a = r.a0; a <= r.a1; a++) {
+        const i = this.wtile(a, b);
+        if (world.terrain[i] === TERRAIN.WATER) { lower = true; if (world.road[i]) upper = true; }
+        else upper = true;
+        if (lower && upper) break;
+      }
+    }
+    return { lower, upper };
+  }
+
+  tileCanvas() {
+    const c = this.tilePool.pop() || makeCanvas(GROUND_TILE, GROUND_TILE), g = c.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalAlpha = 1;
+    g.clearRect(0, 0, GROUND_TILE, GROUND_TILE);
+    return c;
+  }
+
+  freeLook(look) {
+    if (!look) return;
+    for (const c of look) if (c && this.tilePool.length < 16) this.tilePool.push(c);
+  }
+
+  freeTiles(c) {
+    for (const t of c.map.values()) { this.freeLook(t.looks[0]); this.freeLook(t.looks[1]); }
+    c.map.clear();
+  }
+
+  // The map as the ground tiles show it.
+  snapGround(world) {
+    return {
+      world, version: world.version, terrain: world.terrain.slice(), deco: world.deco.slice(), road: world.road.slice(),
+      bld: world.bld.slice(), waterDist: world.waterDist.slice(), shade: world.shade.slice(), h: world.h.slice(),
+    };
+  }
+
+  // The world tiles that changed since snapshot s (which is brought up to date), as a box, or null.
+  diffGround(s, world) {
+    const n = world.n, m = n + 1;
+    let x0 = n, y0 = n, x1 = -1, y1 = -1;
+    for (const key of ['terrain', 'deco', 'road', 'bld', 'waterDist', 'shade']) {
+      const was = s[key], now = world[key];
+      for (let i = 0; i < was.length; i++) {
+        if (was[i] === now[i]) continue;
+        was[i] = now[i];
+        const x = i % n, y = (i / n) | 0;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+    }
+    for (let i = 0; i < s.h.length; i++) {
+      if (s.h[i] === world.h[i]) continue;
+      s.h[i] = world.h[i];
+      const x = i % m, y = (i / m) | 0;
+      x0 = Math.min(x0, Math.max(0, x - 1)); x1 = Math.max(x1, Math.min(n - 1, x));
+      y0 = Math.min(y0, Math.max(0, y - 1)); y1 = Math.max(y1, Math.min(n - 1, y));
+    }
+    s.version = world.version;
+    return x1 < 0 ? null : { x0, y0, x1, y1 };
+  }
+
+  // Forgets the tiles of set c that can show world tiles in box (plus room for shadows, banks,
+  // the sides of the map and the shading of neighbouring tiles).
+  dropTiles(c, box) {
+    const n = this.game.world.n, rot = this.rot, M = 4;
+    const x0 = Math.max(0, box.x0 - M), y0 = Math.max(0, box.y0 - M), x1 = Math.min(n, box.x1 + 1 + M), y1 = Math.min(n, box.y1 + 1 + M);
+    let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+    for (const [x, y] of [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]) {
+      const a = rotX(rot, n, x, y), b = rotY(rot, n, x, y);
+      a0 = Math.min(a0, a); a1 = Math.max(a1, a); b0 = Math.min(b0, b); b1 = Math.max(b1, b);
+    }
+    const zTop = LAND_Z + MAX_HEIGHT * HEIGHT_STEP + 0.2;
+    const mx0 = (a0 - b1) / 2, mx1 = (a1 - b0) / 2, my0 = (a0 + b0) / 4 - zTop * ZK, my1 = (a1 + b1) / 4 - BASE_Z * ZK;
+    const i0 = Math.floor(mx0 / c.s), i1 = Math.floor(mx1 / c.s), j0 = Math.floor(my0 / c.s), j1 = Math.floor(my1 / c.s);
+    for (const [key, t] of c.map) {
+      if (t.i < i0 || t.i > i1 || t.j < j0 || t.j > j1) continue;
+      this.freeLook(t.looks[0]);
+      this.freeLook(t.looks[1]);
+      c.map.delete(key);
     }
   }
 
@@ -432,14 +752,20 @@ class Renderer {
       ctx.fillStyle = this.tint(WATER_COLORS[l], 1);
       ctx.fill();
     }
+  }
+
+  // Drifting ripples on the water, drawn every frame over the cached ground's water.
+  drawRipples(r) {
+    const world = this.game.world, ctx = this.ctx, v = this.v;
     if (v.T < 16) return;
-    // Drifting ripples.
     const t = this.game.clock;
+    let any = false;
+    this.setIso(WATER_Z);
     ctx.beginPath();
-    for (let l = 0; l < 4; l++) {
-      const L = this.list(l);
-      for (let k = 0; k < L.length; k += 2) {
-        const a = L[k], b = L[k + 1];
+    for (let b = r.b0; b <= r.b1; b++) {
+      for (let a = r.a0; a <= r.a1; a++) {
+        if (world.terrain[this.wtile(a, b)] !== TERRAIN.WATER || !this.onScreen(a, b, 0)) continue;
+        any = true;
         for (let j = 0; j < 2; j++) {
           const h = hash01(a * 2 + j, b, 7);
           const ph = (t * 0.06 + h) % 1;
@@ -450,15 +776,17 @@ class Renderer {
         }
       }
     }
+    if (!any) return;
     ctx.lineWidth = 2.8 / v.T;
     ctx.lineCap = 'round';
     ctx.strokeStyle = `rgba(255,255,255,${(0.28 * (1 - this.nightMix)).toFixed(3)})`;
     ctx.stroke();
   }
 
-  // Low banks where land meets water in front of it, plus foam along their base.
-  drawShore(r) {
-    const world = this.game.world, ctx = this.ctx, N = this.N, terrain = world.terrain;
+  // Low banks where land meets water in front of it ('banks', in the cached ground), or the foam
+  // along their base ('foam', drawn every frame, under the banks).
+  drawShore(r, part) {
+    const world = this.game.world, ctx = this.ctx, N = this.N, terrain = world.terrain, banks = part === 'banks';
     const paths = {};
     const foam = [];
     const face = (name, side, a0, b0, a1, b1, t0, t1, u0, u1) => {
@@ -487,23 +815,26 @@ class Renderer {
         if (!right && !left) continue;
         const sand = t === TERRAIN.SAND;
         if (right) {
-          bank(1, sand, a + 1, b, a + 1, b + 1, this.vh(a + 1, b), this.vh(a + 1, b + 1));
+          if (banks) bank(1, sand, a + 1, b, a + 1, b + 1, this.vh(a + 1, b), this.vh(a + 1, b + 1));
           foam.push(a + 1.05, b, a + 1.05, b + 1);
         }
         if (left) {
-          bank(0, sand, a, b + 1, a + 1, b + 1, this.vh(a, b + 1), this.vh(a + 1, b + 1));
+          if (banks) bank(0, sand, a, b + 1, a + 1, b + 1, this.vh(a, b + 1), this.vh(a + 1, b + 1));
           foam.push(a, b + 1.05, a + 1, b + 1.05);
         }
       }
     }
     if (!foam.length) return;
-    this.setIso(WATER_Z);
-    ctx.beginPath();
-    for (let k = 0; k < foam.length; k += 4) { ctx.moveTo(foam[k], foam[k + 1]); ctx.lineTo(foam[k + 2], foam[k + 3]); }
-    ctx.lineWidth = 0.07;
-    ctx.lineCap = 'round';
-    ctx.strokeStyle = `rgba(255,255,255,${((0.35 + 0.12 * Math.sin(this.game.clock * 1.6)) * (1 - this.nightMix)).toFixed(3)})`;
-    ctx.stroke();
+    if (!banks) {
+      this.setIso(WATER_Z);
+      ctx.beginPath();
+      for (let k = 0; k < foam.length; k += 4) { ctx.moveTo(foam[k], foam[k + 1]); ctx.lineTo(foam[k + 2], foam[k + 3]); }
+      ctx.lineWidth = 0.07;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = `rgba(255,255,255,${((0.35 + 0.12 * Math.sin(this.game.clock * 1.6)) * (1 - this.nightMix)).toFixed(3)})`;
+      ctx.stroke();
+      return;
+    }
     this.setIso(0);
     for (const name of ['turf', 'topsoil', 'sand']) {
       for (const side of [0, 1]) {
@@ -541,8 +872,8 @@ class Renderer {
 
   // Marks the blocks of a cache that can show on screen this frame.
   cullChunks(g) {
-    if (g.frame === this.frameNo) return;
-    g.frame = this.frameNo;
+    if (g.view === this.viewNo) return;
+    g.view = this.viewNo;
     const v = this.v;
     for (const c of g.chunks) {
       const x0 = v.ox + (c.p0 - c.q1) * v.hw, x1 = v.ox + (c.p1 - c.q0) * v.hw;
@@ -551,57 +882,51 @@ class Renderer {
     }
   }
 
-  // Land outlines, as flat quads or pairs of sloped triangles, by colour and shading. Tiles are
-  // drawn about 1.4 screen pixels oversized to hide seams between colours, so the outlines also
-  // depend on a zoom band (half an octave wide).
+  // Land outlines for each view tile: a flat quad, or two sloped triangles, each with a colour and
+  // shading key. Tiles are drawn about 1.4 screen pixels oversized to hide seams between colours,
+  // so the outlines also depend on a zoom band (half an octave wide). Each quad and triangle is
+  // filled on its own: the canvas draws many small convex shapes far faster than a few large
+  // outlines made of many parts.
   landCacheFor() {
     const world = this.game.world, band = Math.floor(Math.log2(this.v.T) * 2), old = this.landCache;
     if (old && old.world === world && old.version === world.version && old.rot === this.rot && old.band === band) return old;
-    const g = this.newGround(world, band), N = this.N, keys = LAND_COLORS.length * SHADE_LEVELS;
-    const ex = 1.4 / Math.pow(2, band / 2);
-    for (const c of g.chunks) c.paths = new Array(keys).fill(null);
+    const N = this.N, ex = 1.4 / Math.pow(2, band / 2);
+    // Two shape slots per view tile: key[s] (-1 when empty), quad[2s..2s+3] (x, y, w, h of a flat
+    // tile in iso units) or tri[s] (a sloped triangle).
+    const g = { world, version: world.version, rot: this.rot, band, key: new Int16Array(N * N * 2).fill(-1), quad: new Float64Array(N * N * 4), tri: new Array(N * N * 2).fill(null) };
     for (let b = 0; b < N; b++) {
       for (let a = 0; a < N; a++) {
-        const i = this.wtile(a, b), t = world.terrain[i];
+        const i = this.wtile(a, b), t = world.terrain[i], s = (b * N + a) * 2;
         if (t === TERRAIN.WATER) continue;
-        const c = this.chunkAt(g, a, b);
         const base = t === TERRAIN.SAND ? 12 + (world.shade[i] % 3) : (isTreeDeco(world.deco[i]) ? 6 : 0) + world.shade[i];
         const h0 = this.vh(a, b), h1 = this.vh(a + 1, b), h2 = this.vh(a + 1, b + 1), h3 = this.vh(a, b + 1);
         if (h0 === h1 && h1 === h2 && h2 === h3) {
-          const k = base * SHADE_LEVELS + 8, p = c.paths[k] || (c.paths[k] = new Path2D());
-          const s = K2 * (LAND_Z + h0 * HEIGHT_STEP);
-          p.moveTo(a - s - ex, b - s - ex);
-          p.lineTo(a + 1 - s + ex, b - s - ex);
-          p.lineTo(a + 1 - s + ex, b + 1 - s + ex);
-          p.lineTo(a - s - ex, b + 1 - s + ex);
-          p.closePath();
+          const z = K2 * (LAND_Z + h0 * HEIGHT_STEP);
+          g.key[s] = base * SHADE_LEVELS + 8;
+          g.quad[s * 2] = a - z - ex;
+          g.quad[s * 2 + 1] = b - z - ex;
+          g.quad[s * 2 + 2] = g.quad[s * 2 + 3] = 1 + 2 * ex;
         } else if (h0 === h2) {
-          this.landTri(c, base, a, b, h0, a + 1, b, h1, a + 1, b + 1, h2, ex);
-          this.landTri(c, base, a, b, h0, a + 1, b + 1, h2, a, b + 1, h3, ex);
+          this.landTri(g, s, base, a, b, h0, a + 1, b, h1, a + 1, b + 1, h2, ex);
+          this.landTri(g, s + 1, base, a, b, h0, a + 1, b + 1, h2, a, b + 1, h3, ex);
         } else {
-          this.landTri(c, base, a, b, h0, a + 1, b, h1, a, b + 1, h3, ex);
-          this.landTri(c, base, a + 1, b, h1, a + 1, b + 1, h2, a, b + 1, h3, ex);
+          this.landTri(g, s, base, a, b, h0, a + 1, b, h1, a, b + 1, h3, ex);
+          this.landTri(g, s + 1, base, a + 1, b, h1, a + 1, b + 1, h2, a, b + 1, h3, ex);
         }
       }
-    }
-    for (const c of g.chunks) {
-      c.keys = [];
-      c.list = [];
-      for (let k = 0; k < keys; k++) if (c.paths[k]) { c.keys.push(k); c.list.push(c.paths[k]); }
-      c.paths = null;
     }
     this.landCache = g;
     return g;
   }
 
-  landTri(c, base, a0, b0, h0, a1, b1, h1, a2, b2, h2, ex) {
+  landTri(g, s, base, a0, b0, h0, a1, b1, h1, a2, b2, h2, ex) {
     const z0 = LAND_Z + h0 * HEIGHT_STEP, z1 = LAND_Z + h1 * HEIGHT_STEP, z2 = LAND_Z + h2 * HEIGHT_STEP;
     const ux = a1 - a0, uy = b1 - b0, uz = z1 - z0, wx = a2 - a0, wy = b2 - b0, wz = z2 - z0;
     let nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
     if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
     const d = (nx * SUN_DIR[0] + ny * SUN_DIR[1] + nz * SUN_DIR[2]) / Math.hypot(nx, ny, nz) - SUN_DIR[2];
-    const k = base * SHADE_LEVELS + 8 + clamp(Math.round(d * 36), -8, 7);
-    const p = c.paths[k] || (c.paths[k] = new Path2D());
+    g.key[s] = base * SHADE_LEVELS + 8 + clamp(Math.round(d * 36), -8, 7);
+    const p = g.tri[s] = new Path2D();
     const p0a = a0 - K2 * z0, p0b = b0 - K2 * z0, p1a = a1 - K2 * z1, p1b = b1 - K2 * z1, p2a = a2 - K2 * z2, p2b = b2 - K2 * z2;
     const ca = (p0a + p1a + p2a) / 3, cb = (p0b + p1b + p2b) / 3, f = 1 + ex * 2.2;
     p.moveTo(ca + (p0a - ca) * f, cb + (p0b - cb) * f);
@@ -753,16 +1078,23 @@ class Renderer {
     g.speckles = true;
   }
 
-  drawLand() {
-    const ctx = this.ctx, g = this.landCacheFor();
-    this.cullChunks(g);
+  // Land in view range r: the quads and triangles in order of key, so that neighbouring fills
+  // overlap along the seams the same way everywhere.
+  drawLand(r) {
+    const ctx = this.ctx, g = this.landCacheFor(), N = this.N, key = g.key, quad = g.quad, tri = g.tri;
+    if (!this.landOrder || this.landOrder.length < N * N * 2) this.landOrder = new Uint32Array(N * N * 2);
+    let m = 0;
+    for (let b = r.b0; b <= r.b1; b++) {
+      for (let s = (b * N + r.a0) * 2, e = (b * N + r.a1) * 2 + 1; s <= e; s++) if (key[s] >= 0) this.landOrder[m++] = key[s] * 65536 + s;
+    }
+    const order = this.landOrder.subarray(0, m).sort();
     this.setIso(0);
-    for (const c of g.chunks) {
-      if (!c.vis) continue;
-      for (let j = 0; j < c.keys.length; j++) {
-        ctx.fillStyle = this.landStyle(c.keys[j]);
-        ctx.fill(c.list[j]);
-      }
+    let last = -1;
+    for (let j = 0; j < m; j++) {
+      const k = order[j] >>> 16, s = order[j] & 0xffff, p = tri[s];
+      if (k !== last) { ctx.fillStyle = this.landStyle(k); last = k; }
+      if (p) ctx.fill(p);
+      else ctx.fillRect(quad[s * 2], quad[s * 2 + 1], quad[s * 2 + 2], quad[s * 2 + 3]);
     }
     if (this.v.T < 30) return;
     const s = this.staticCacheFor();
@@ -920,45 +1252,87 @@ class Renderer {
     ctx.globalAlpha = 1;
   }
 
-  // Data views (traffic, crime, services) tint the ground under the city. Their values change once
-  // a simulation tick, so each block of tinted outlines is kept until the next tick, and only
-  // blocks on screen are brought up to date.
+  // Data views (traffic, crime, services) tint the ground under the city. Like the ground, the tint
+  // is kept in image tiles (see drawGround), which are drawn again a few a frame when the values
+  // change: police and fire cover change every 8 ticks and crime every 4, and no tile is drawn
+  // more than four times a second. While the zoom changes, the tiles are shown scaled.
   drawOverlay() {
     const game = this.game, mode = game.overlay, sim = game.sim, world = game.world;
-    if (!mode || mode === 'none' || !sim.maps) return;
-    const ctx = this.ctx, N = this.N, cols = 6;
-    let g = this.overlayCache;
-    if (!g || g.world !== world || g.version !== world.version || g.rot !== this.rot || g.maps !== sim.maps) {
-      g = this.overlayCache = this.newGround(world, 0);
-      g.maps = sim.maps;
+    let c = this.overlayTiles;
+    if (!mode || mode === 'none' || !sim.maps) {
+      if (c) { this.freeTiles(c); this.overlayTiles = null; }
+      return;
     }
-    this.cullChunks(g);
-    // Police and fire cover change every 8 ticks and crime every 4; nothing is redrawn more than
-    // four times a second.
+    const T = this.v.T;
+    if (!c || c.world !== world || c.rot !== this.rot || c.dpr !== this.dpr || c.mode !== mode ||
+        (c.T !== T && (this.zoom === this.targetZoom || Math.abs(Math.log2(T / c.T)) > 0.25))) {
+      if (c) this.freeTiles(c);
+      c = this.overlayTiles = Object.assign(this.newTileSet(world, T, false), { mode });
+    }
     const stamp = mode === 'police' || mode === 'fire' ? sim.tick >> 3 : (mode === 'crime' ? sim.tick >> 2 : sim.tick);
-    const now = performance.now();
-    g.chunks.forEach((c, ci) => {
-      if (!c.vis || (c.mode === mode && (c.stamp === stamp || now - c.built < 250))) return;
-      c.mode = mode;
-      c.stamp = stamp;
-      c.built = now;
-      c.cols = [null, null, null, null, null, null];
-      const a0 = (ci % g.cn) * GROUND_CHUNK, b0 = ((ci / g.cn) | 0) * GROUND_CHUNK;
-      for (let b = b0; b < Math.min(N, b0 + GROUND_CHUNK); b++) {
-        for (let a = a0; a < Math.min(N, a0 + GROUND_CHUNK); a++) {
-          const i = this.wtile(a, b), val = sim.overlayValue(mode, i);
+    const now = performance.now(), vis = this.tilesInView(c, true), stale = [];
+    for (const t of vis) {
+      t.used = this.frameNo;
+      if (!t.looks[0]) this.renderOverlayTile(c, t, stamp, now);
+      else if ((t.stamp !== stamp || t.version !== world.version || t.maps !== sim.maps) && now - t.built >= 250) stale.push(t);
+    }
+    if (stale.length) {
+      const v = this.v, cx = this.w / 2, cy = this.h / 2, s = c.s * v.T;
+      const dist = (t) => Math.abs(v.ox + (t.i + 0.5) * s - cx) + Math.abs(v.oy + (t.j + 0.5) * s - cy);
+      stale.sort((p, q) => dist(p) - dist(q));
+      for (let k = 0; k < Math.min(OVERLAY_BUDGET, stale.length); k++) this.renderOverlayTile(c, stale[k], stamp, now);
+    }
+    const ctx = this.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    for (const t of vis) {
+      const img = t.looks[0][0];
+      if (!img) continue;
+      const q = this.tileRect(c, t);
+      ctx.drawImage(img, q.x, q.y, q.w, q.h);
+    }
+    if ((this.frameNo & 15) === 0) this.evictTiles(c, vis, null);
+  }
+
+  // Draws the tint of tile t of data-view tile set c: one outline per colour, so that translucent
+  // neighbours of the same colour show no seams.
+  renderOverlayTile(c, t, stamp, now) {
+    const css = GROUND_TILE / c.dpr, T = c.T, game = this.game, sim = game.sim, N = this.N, cols = 6;
+    const keep = [this.ctx, this.v, this.w, this.h, this.liftPx];
+    const v = { T, hw: T / 2, hq: T / 4, zk: ZK * T, ox: -t.i * css, oy: -t.j * css };
+    this.v = v;
+    this.w = this.h = css;
+    this.liftPx = (MAX_HEIGHT * HEIGHT_STEP + LAND_Z) * v.zk;
+    const r = this.rangeFor(v, css, css), paths = [null, null, null, null, null, null];
+    let any = false, img = null;
+    if (r) {
+      for (let b = r.b0; b <= r.b1; b++) {
+        for (let a = r.a0; a <= r.a1; a++) {
+          const i = this.wtile(a, b), val = sim.overlayValue(c.mode, i);
           if (val < 0) continue;
           const col = Math.min(cols - 1, Math.floor(val * cols));
-          this.tilePath(i % N, (i / N) | 0, 0.004, c.cols[col] || (c.cols[col] = new Path2D()));
+          this.tilePath(i % N, (i / N) | 0, 0.004, paths[col] || (paths[col] = new Path2D()));
+          any = true;
         }
       }
-    });
-    this.setIso(0);
-    const palette = OVERLAY_PALETTES[mode] || OVERLAY_PALETTES.good;
-    for (let col = 0; col < cols; col++) {
-      ctx.fillStyle = palette[col];
-      for (const c of g.chunks) if (c.vis && c.cols && c.cols[col]) ctx.fill(c.cols[col]);
     }
+    if (any) {
+      img = this.tileCanvas();
+      this.ctx = img.getContext('2d');
+      this.setIso(0);
+      const palette = OVERLAY_PALETTES[c.mode] || OVERLAY_PALETTES.good;
+      for (let col = 0; col < cols; col++) {
+        if (!paths[col]) continue;
+        this.ctx.fillStyle = palette[col];
+        this.ctx.fill(paths[col]);
+      }
+    }
+    [this.ctx, this.v, this.w, this.h, this.liftPx] = keep;
+    if (t.looks[0]) this.freeLook(t.looks[0]);
+    t.looks[0] = [img];
+    t.stamp = stamp;
+    t.version = game.world.version;
+    t.maps = sim.maps;
+    t.built = now;
   }
 
   // ---- Objects ---------------------------------------------------------------
