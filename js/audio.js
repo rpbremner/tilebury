@@ -8,7 +8,16 @@ class Sfx {
     this.enabled = true;
   }
 
+  // Browsers let audio start only once the player has clicked, tapped or pressed a key on the
+  // page, and warn about every earlier attempt. Until then sounds are skipped, such as a fire
+  // alarm in a city reopened from a save.
+  static allowed() {
+    const ua = navigator.userActivation;
+    return !ua || ua.hasBeenActive;
+  }
+
   ensure() {
+    if (!Sfx.allowed()) return null;
     if (!this.ac) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
