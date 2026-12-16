@@ -15,7 +15,12 @@ const CAR_CAP = 240;            // most cars making trips at once
 const CARS_PER_RESIDENT = 0.08;
 const CAR_PATIENCE = 12;        // game seconds stuck in a queue before a car gives up
 const TURN_HOLD = 5;            // game seconds a waiting car keeps its claim on the next turn
-const PARK_AT = 0.85;           // service vehicles stop this far along the last tile of a route
+const STOP_AT = 0.5;            // trips start and end this far across the end tiles of their route, beside the building
+const KERB_LANE = 0.32;         // distance from a road's centre line to a vehicle pulled in at the kerb
+const KERB_RUN = 0.5;           // tiles a vehicle takes to pull out from the kerb, or in to it
+const FADE_RUN = 0.25;          // tiles before its stop over which an arriving car fades out
+const JUMP_RUN = 0.8;           // tiles a vehicle that changes route takes to blend into its new path
+const HALF_LENGTH = { car: 0.17, police: 0.17, fire: 0.23 }; // of each kind of vehicle, as drawVehicle (sprites.js) draws it
 const PATROLS_PER_STATION = 2;
 const PARTICLE_CAP = 800;
 const SMOKE_CAP = 450;          // factory smoke stops being added past this many particles, leaving room for fires
@@ -24,12 +29,6 @@ const SMOKE_CAP = 450;          // factory smoke stops being added past this man
 function stepDir(i, j, n) {
   const d = j - i;
   return d === -n ? 0 : (d === 1 ? 1 : (d === n ? 2 : 3));
-}
-
-// The tile of building b's footprint beside road tile r (r touches one side of the footprint).
-function footprintTileNear(b, r, n) {
-  const x = r % n, y = (r / n) | 0;
-  return clamp(y, b.y, b.y + b.size - 1) * n + clamp(x, b.x, b.x + b.size - 1);
 }
 
 // How far along its path a car already in a tile must be before a car on another path may come
@@ -121,9 +120,11 @@ class RoadRouter {
     return top;
   }
 
-  // Cheapest road route from any of the start tiles to a road tile beside building dest, as an
-  // array of tile indices, or null. Busy roads and turns cost extra, which spreads traffic out.
-  find(world, starts, dest, traffic) {
+  // Cheapest road route from any of the start tiles to one of the end tiles beside building dest
+  // (any road tile beside it unless given), as an array of tile indices, or null. The route may
+  // not leave a start tile for tile `back`, so a vehicle carries on rather than turn straight
+  // round. Busy roads and turns cost extra, which spreads traffic out.
+  find(world, starts, dest, traffic, ends, back) {
     const n = world.n, road = world.road;
     this.ensure(n);
     if (++this.stamp >= 0xFFFFFFFF) {
@@ -132,7 +133,7 @@ class RoadRouter {
     }
     const st = this.stamp, g = this.g, prev = this.prev, seen = this.seen, closed = this.closed, goal = this.goal;
     let goals = 0;
-    for (const r of dest.roads) if (road[r]) { goal[r] = st; goals++; }
+    for (const r of ends || dest.roads) if (road[r]) { goal[r] = st; goals++; }
     if (!goals) return null;
     // Manhattan distance to the ring of tiles around the footprint never overestimates.
     const x0 = dest.x - 1, y0 = dest.y - 1, x1 = dest.x + dest.size, y1 = dest.y + dest.size;
@@ -157,7 +158,7 @@ class RoadRouter {
         const nx = x + DIRS[d][0], ny = y + DIRS[d][1];
         if (nx < 0 || ny < 0 || nx >= n || ny >= n) continue;
         const j = ny * n + nx;
-        if (!road[j] || closed[j] === st) continue;
+        if (!road[j] || closed[j] === st || (p < 0 && j === back)) continue;
         let cost = 1;
         if (traffic) cost += Math.min(2, traffic[j] / TRAFFIC_HEAVY);
         if (p >= 0 && j - i !== i - p) cost += 0.35;
@@ -171,9 +172,12 @@ class RoadRouter {
   }
 }
 
-// Vehicles. A route is a list of road tiles; `from` and `to` are the tiles just before and after
-// it (the footprint tiles of the buildings at either end). Position is tile k of the route plus
-// t (0..1) across it, along a curve from the entry edge through the tile centre to the exit edge.
+// Vehicles. A route is a list of road tiles, from one beside the building a trip starts at to one
+// beside the building it ends at; `from` is the road tile the vehicle came from before its route
+// began, or -1. Position is tile k of the route plus t (0..1) across it, along a curve from the
+// entry edge through the tile centre to the exit edge. Trips start and end STOP_AT across the end
+// tiles, running straight along the road there: a vehicle pulls out from the kerb, and pulls in
+// to it where it stops, instead of driving into the buildings.
 // Cars hold the half-tile lane cell they are in: cell = (tile, half, direction of travel). They
 // are also listed in the tile they are in (occupants), with their movement through it in `box`,
 // so that crossing traffic waits. Emergency vehicles take no cells and give way to nobody.
@@ -186,6 +190,7 @@ class Cars {
     this.occupants = new Map(); // tile -> cars in it, or that have taken their place in it
     this.turns = new Map();     // tile -> the car waiting longest to go into it
     this.probe = { x: 0, y: 0, ox: 0, oy: 0, dir: 0 };
+    this.probe2 = { x: 0, y: 0, ox: 0, oy: 0, dir: 0 };
     this.cellN = -1;
     this.version = -1;
     this.nextId = 1;
@@ -242,12 +247,8 @@ class Cars {
   // ---- Lane cells ---------------------------------------------------------
 
   cellKey(c, k, half) {
-    const n = this.game.world.n, path = c.path, cur = path[k];
-    const prev = k > 0 ? path[k - 1] : c.from, next = k + 1 < path.length ? path[k + 1] : c.to;
-    let d;
-    if (half === 0) d = prev >= 0 ? stepDir(prev, cur, n) : (next >= 0 ? stepDir(cur, next, n) : 1);
-    else d = next >= 0 ? stepDir(cur, next, n) : (prev >= 0 ? stepDir(prev, cur, n) : 1);
-    return (cur * 2 + half) * 4 + d;
+    const m = this.movement(c, k);
+    return (c.path[k] * 2 + half) * 4 + (half === 0 ? m >> 2 : m & 3);
   }
 
   claim(c, k, half) {
@@ -266,11 +267,37 @@ class Cars {
 
   // ---- Giving way inside tiles ------------------------------------------------------
 
-  // Movement of vehicle c through tile k of its route.
+  // Movement of vehicle c through tile k of its route: entry direction * 4 + exit direction.
+  // Where the route starts or ends, the missing side is straight across from the other, so trips
+  // begin and end along the road.
   movement(c, k) {
     const n = this.game.world.n, path = c.path, cur = path[k];
-    const prev = k > 0 ? path[k - 1] : c.from, next = k + 1 < path.length ? path[k + 1] : c.to;
-    return stepDir(prev, cur, n) * 4 + stepDir(cur, next, n);
+    const prev = k > 0 ? path[k - 1] : c.from, next = k + 1 < path.length ? path[k + 1] : -1;
+    let din = prev >= 0 ? stepDir(prev, cur, n) : -1;
+    let dout = next >= 0 ? stepDir(cur, next, n) : din;
+    if (din < 0) din = dout >= 0 ? dout : this.roadAxis(cur);
+    if (dout < 0) dout = din;
+    return din * 4 + dout;
+  }
+
+  // Direction along the road at a tile that is a whole route: north-south only where the road
+  // runs no other way.
+  roadAxis(tile) {
+    const world = this.game.world, n = world.n, m = world.roadMask(tile % n, (tile / n) | 0);
+    return (m & 5) && !(m & 10) ? 2 : 1;
+  }
+
+  // Whether a vehicle can stop at the kerb of road tile `tile`: on a straight stretch or at a dead
+  // end. At junctions and bends the kerb is where other traffic turns.
+  kerbside(tile) {
+    const world = this.game.world, n = world.n, m = world.roadMask(tile % n, (tile / n) | 0);
+    return m === 5 || m === 10 || m === 0 || m === 1 || m === 2 || m === 4 || m === 8;
+  }
+
+  // Road tiles beside building b to start or end a trip at: those with a kerb, if there are any.
+  stopTiles(b) {
+    const out = b.roads.filter(r => this.kerbside(r));
+    return out.length ? out : b.roads;
   }
 
   addOccupant(tile, c) {
@@ -322,15 +349,16 @@ class Cars {
   }
 
   // True when movement m through tile `tile` would come too close to a car in it that is not yet
-  // far enough along its own path, or would cross the car whose turn it is. A turn lapses after
-  // TURN_HOLD seconds of waiting: by then the waiting car is usually stuck behind the very cars
-  // that are giving way to it.
+  // far enough along its own path, or would cross the car whose turn it is, or when a vehicle is
+  // turning round in the tile. A turn lapses after TURN_HOLD seconds of waiting: by then the
+  // waiting car is usually stuck behind the very cars that are giving way to it.
   boxBusy(c, tile, m) {
     const row = m * 16, list = this.occupants.get(tile);
     if (list) {
       for (const o of list) {
         if (o === c) continue;
         const inside = (o.box >> 4) === tile, mo = (inside ? o.box : o.ahead) & 15;
+        if (inside && this.roundIn(o, tile)) return true;
         if (inside ? o.t < CAR_CLEAR[row + mo] : CAR_CLEAR[row + mo] > 0) return true;
       }
     }
@@ -409,13 +437,14 @@ class Cars {
 
   // ---- Starting and steering vehicles ------------------------------------------
 
-  make(kind, path, fromTile, dest) {
-    const n = this.game.world.n;
+  make(kind, path, dest) {
     return {
       id: this.nextId++, kind, color: kind === 'car' ? Math.floor(Math.random() * CAR_COLORS.length) : 0,
-      path, k: 0, t: 0, from: fromTile, to: footprintTileNear(dest, path[path.length - 1], n), dest: dest.id,
+      path, k: 0, t: STOP_AT, from: -1, dest: dest.id,
       speed: 0.95 + Math.random() * 0.35, emergency: false, siren: false, park: false, holdTime: 0,
       state: 'drive', hold: 0, wait: 0, cell: -1, box: -1, ahead: -1, waitBox: -1, waitM: 0, task: null,
+      pulling: this.kerbside(path[0]), pullFrom: KERB_LANE, pull0: STOP_AT, pullRun: KERB_RUN, kerbIn: this.kerbside(path[path.length - 1]),
+      turnTile: -1, jump: false, jx: 0, jy: 0, j0: 0,
       x: 0, y: 0, z: LAND_Z, dir: 0, alpha: 0, ox: 0, oy: 0,
     };
   }
@@ -423,15 +452,16 @@ class Cars {
   // Starts a vehicle at building `from`, bound for building `to`. Returns it, or null when there is
   // no route or (for ordinary traffic) the way onto the road is not clear.
   launch(kind, from, to, emergency) {
-    const world = this.game.world, n = world.n;
+    const world = this.game.world, traffic = this.trafficMap();
     if (!this.connected(from, to)) return null;
-    const path = this.router.find(world, from.roads, to, this.trafficMap());
-    if (!path) return null;
-    const c = this.make(kind, path, footprintTileNear(from, path[0], n), to);
+    const path = this.router.find(world, this.stopTiles(from), to, traffic, this.stopTiles(to)) || this.router.find(world, from.roads, to, traffic);
+    // A trip that starts and ends on the same road tile would not be seen to go anywhere.
+    if (!path || (kind === 'car' && path.length < 2)) return null;
+    const c = this.make(kind, path, to);
     c.emergency = !!emergency;
     if (!c.emergency) {
-      const m = this.movement(c, 0);
-      if (this.boxBusy(c, path[0], m) || !this.wayOut(c, 0, m, false) || !this.claim(c, 0, 0)) return null;
+      const m = this.movement(c, 0), behind = this.cells[path[0] * 8 + (m >> 2)];
+      if ((behind && behind !== c) || this.boxBusy(c, path[0], m) || !this.wayOut(c, 0, m, false) || !this.claim(c, 0, 1)) return null;
       this.enterBox(c, 0);
     }
     this.list.push(c);
@@ -439,29 +469,60 @@ class Cars {
     return c;
   }
 
-  // New route to building goal, onward from the road tile the vehicle is on. A parked vehicle
-  // pulls out from the kerb where it stopped.
+  // New route to building goal, onward from the road tile the vehicle is on. Where it can, the
+  // vehicle finishes this tile as planned and goes on from the next tile ahead, so a parked one
+  // pulls out along the road; otherwise it turns off here or, at a dead end, turns round. Any jump
+  // to the new path is blended out over JUMP_RUN.
   redirect(c, goal) {
     const world = this.game.world, n = world.n, comp = this.game.sim.comp, cur = c.path[c.k];
     if (!goal.roads || !world.road[cur] || !comp || comp[cur] < 0 || !goal.roads.some(r => comp[r] === comp[cur])) return false;
-    const path = this.router.find(world, [cur], goal, this.trafficMap());
+    const traffic = this.trafficMap(), ends = this.stopTiles(goal), back = c.k > 0 ? c.path[c.k - 1] : c.from;
+    const before = this.movement(c, c.k), ax = cur % n + DIRS[before & 3][0], ay = ((cur / n) | 0) + DIRS[before & 3][1];
+    const ahead = c.k + 1 < c.path.length ? c.path[c.k + 1] : (ax >= 0 && ay >= 0 && ax < n && ay < n ? ay * n + ax : -1);
+    let path = null;
+    if (ahead >= 0 && world.road[ahead]) {
+      const rest = this.router.find(world, [ahead], goal, traffic, ends, cur) || this.router.find(world, [ahead], goal, traffic, null, cur);
+      if (rest) path = [cur].concat(rest);
+    }
+    if (!path) path = this.router.find(world, [cur], goal, traffic, ends, back) || this.router.find(world, [cur], goal, traffic, ends) || this.router.find(world, [cur], goal, traffic);
     if (!path) return false;
-    const parked = c.state === 'hold';
-    const fromTile = parked ? c.to : (c.k > 0 ? c.path[c.k - 1] : c.from);
-    const t = parked ? 1 - PARK_AT : Math.min(c.t, 0.45);
+    const parked = c.state === 'hold', uturn = back >= 0 && path.length > 1 && path[1] === back;
+    // Only turn round on the move where nobody else is in the tile to be swept across, and only
+    // change the way out of a tile before the middle of it, where the new curve leaves the old
+    // one; past that, ordinary traffic leaves the road instead.
+    if (uturn && !parked && !c.emergency && !this.clearToTurn(c, cur)) return false;
+    const late = !uturn && !parked && c.t > 0.45 && this.movement({ path, from: back }, 0) !== before;
+    if (late && !c.emergency) return false;
+    const t0 = c.t, ox = c.x, oy = c.y, lane = this.laneAt(c, c.k + c.t);
     this.vacate(c);
     c.path = path;
     c.k = 0;
-    c.t = t;
-    c.from = fromTile;
-    c.to = footprintTileNear(goal, path[path.length - 1], n);
+    c.from = uturn ? -1 : back;
+    // Turning round, the vehicle keeps its place along the tile; an emergency vehicle changing its
+    // way out late goes back to where the new curve leaves the old one.
+    c.t = uturn ? 1 - t0 : (late ? 0.45 : t0);
     c.dest = goal.id;
     c.state = 'drive';
     c.wait = 0;
+    c.kerbIn = this.kerbside(path[path.length - 1]);
+    // It moves over to its lane from where it was: from the kerb, or across the road when it turns
+    // round, which it does within the tile and with the tile to itself. Turning round it starts
+    // far enough from the kerb to keep its tail off the buildings, and swings across nose first.
+    c.pull0 = c.t;
+    c.pullFrom = uturn ? -Math.min(lane, 0.49 - (HALF_LENGTH[c.kind] || HALF_LENGTH.car)) : lane;
+    c.pullRun = uturn ? clamp(1 - c.t, 0.3, 0.45) : KERB_RUN;
+    c.pulling = uturn || Math.abs(lane - CAR_LANE) > 0.005;
+    c.turnTile = uturn && !c.emergency ? cur : -1;
     if (!c.emergency) {
-      this.claim(c, 0, t < 0.5 ? 0 : 1);
+      this.claim(c, 0, c.t < 0.5 ? 0 : 1);
       this.enterBox(c, 0);
     }
+    c.jump = false;
+    this.place(c);
+    c.jx = ox - c.x;
+    c.jy = oy - c.y;
+    c.j0 = c.t;
+    c.jump = Math.hypot(c.jx, c.jy) > 0.01;
     this.place(c);
     return true;
   }
@@ -661,30 +722,51 @@ class Cars {
   // ---- Movement -------------------------------------------------------------------
 
   turning(c) {
-    const path = c.path, k = c.k;
-    const prev = k > 0 ? path[k - 1] : c.from, next = k + 1 < path.length ? path[k + 1] : c.to;
-    return prev >= 0 && next >= 0 && path[k] - prev !== next - path[k];
+    const m = this.movement(c, c.k);
+    return (m >> 2) !== (m & 3) || this.roundIn(c, c.path[c.k]);
+  }
+
+  // Whether vehicle c is turning round in tile `tile`. It sweeps across both lanes there, so it
+  // has the tile to itself (see boxBusy).
+  roundIn(c, tile) { return c.turnTile === tile && c.k === 0; }
+
+  // Whether nobody but vehicle c is in tile `tile` or has a place in it.
+  clearToTurn(c, tile) {
+    const list = this.occupants.get(tile);
+    if (list) for (const o of list) if (o !== c) return false;
+    for (let i = 0; i < 8; i++) { const o = this.cells[tile * 8 + i]; if (o && o !== c) return false; }
+    return true;
+  }
+
+  // Distance from the road's centre line to vehicle c at s along its route: the right-hand lane,
+  // or the kerb, which it pulls out from where its route starts and in to where it stops. A
+  // vehicle given a new route moves over to its lane from where it was; turning round, it swings
+  // across the road at once, nose first, and straightens up in its lane by the end of the tile.
+  laneAt(c, s) {
+    let lane = CAR_LANE;
+    if (c.pulling && s < c.pull0 + c.pullRun) {
+      const x = clamp((s - c.pull0) / c.pullRun, 0, 1);
+      lane += (c.pullFrom - CAR_LANE) * (c.pullFrom < 0 ? 1 - Math.sin(x * Math.PI / 2) : 1 - smoothstep(0, 1, x));
+    }
+    const end = c.path.length - 1 + STOP_AT;
+    if (c.kerbIn && s > end - KERB_RUN) lane += (KERB_LANE - lane) * smoothstep(end - KERB_RUN, end, s);
+    return lane;
   }
 
   // Position, lane offset and heading of vehicle c at tile k of its route, t of the way across,
-  // keeping to the right-hand lane. Writes x, y, ox, oy and dir into out.
+  // keeping to the right-hand lane or the kerb (see laneAt). Writes x, y, ox, oy and dir into out.
   curvePoint(c, k, t, out) {
-    const n = this.game.world.n, path = c.path, cur = path[k];
+    const n = this.game.world.n, cur = c.path[k], m = this.movement(c, k), din = m >> 2, dout = m & 3;
     const mx = cur % n + 0.5, my = ((cur / n) | 0) + 0.5;
-    const prev = k > 0 ? path[k - 1] : c.from, next = k + 1 < path.length ? path[k + 1] : c.to;
-    let ex = 0, ey = 0, xx = 0, xy = 0;
-    if (prev >= 0) { ex = (mx + prev % n + 0.5) / 2; ey = (my + ((prev / n) | 0) + 0.5) / 2; }
-    if (next >= 0) { xx = (mx + next % n + 0.5) / 2; xy = (my + ((next / n) | 0) + 0.5) / 2; }
-    if (prev < 0 && next < 0) { ex = mx - 0.5; ey = my; xx = mx + 0.5; xy = my; }
-    else if (prev < 0) { ex = 2 * mx - xx; ey = 2 * my - xy; }
-    else if (next < 0) { xx = 2 * mx - ex; xy = 2 * my - ey; }
+    const ex = mx - DIRS[din][0] / 2, ey = my - DIRS[din][1] / 2, xx = mx + DIRS[dout][0] / 2, xy = my + DIRS[dout][1] / 2;
     const u = 1 - t;
     let tx = 2 * u * (mx - ex) + 2 * t * (xx - mx), ty = 2 * u * (my - ey) + 2 * t * (xy - my);
     const len = Math.hypot(tx, ty);
     if (len > 1e-4) {
       tx /= len; ty /= len;
-      out.ox = -ty * CAR_LANE;
-      out.oy = tx * CAR_LANE;
+      const lane = this.laneAt(c, k + t);
+      out.ox = -ty * lane;
+      out.oy = tx * lane;
       out.dir = Math.abs(tx) > Math.abs(ty) ? (tx > 0 ? 1 : 3) : (ty > 0 ? 2 : 0);
     }
     out.x = u * u * ex + 2 * u * t * mx + t * t * xx + out.ox;
@@ -692,8 +774,26 @@ class Cars {
   }
 
   place(c) {
+    const s = c.k + c.t, p = this.probe2;
     this.curvePoint(c, c.k, c.t, c);
+    this.blend(c, s, c);
+    if (c.jump && s >= c.j0 + JUMP_RUN) c.jump = false;
+    // Heading: the way the vehicle is actually moving, lane changes included, so that it never
+    // slides sideways.
+    const e = s + 0.02, k = Math.min(c.path.length - 1, Math.floor(e));
+    this.curvePoint(c, k, e - k, p);
+    this.blend(c, e, p);
+    const dx = p.x - c.x, dy = p.y - c.y;
+    if (dx * dx + dy * dy > 1e-10) c.dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 1 : 3) : (dy > 0 ? 2 : 0);
     c.z = groundZ(this.game.world, c.x, c.y);
+  }
+
+  // Adds what is left of a jump to a new route to point `out` of vehicle c at s along its route.
+  blend(c, s, out) {
+    if (!c.jump) return;
+    const f = 1 - smoothstep(c.j0, c.j0 + JUMP_RUN, s);
+    out.x += c.jx * f;
+    out.y += c.jy * f;
   }
 
   // Moves vehicle c along its route. Returns false once it has gone.
@@ -708,10 +808,11 @@ class Cars {
       c.alpha -= dt * 2.5;
       return c.alpha > 0;
     }
-    const L = c.path.length, end = c.park ? L - 1 + PARK_AT : L - 0.04;
+    const L = c.path.length, end = L - 1 + STOP_AT;
     const start = c.k + c.t;
     let s = start;
-    let target = Math.min(end, s + dt * c.speed * (c.emergency || !this.turning(c) ? 1 : 0.7));
+    // A vehicle sent on a new route that ends where it already is stops there, never backs up.
+    let target = Math.max(s, Math.min(end, s + dt * c.speed * (c.emergency || !this.turning(c) ? 1 : 0.7)));
     let blocked = false;
     if (!c.emergency) {
       // Claim lane cells ahead. Stop short of a car in the next cell, and before a tile where
@@ -752,7 +853,7 @@ class Cars {
     c.t = target - c.k;
     if (traffic) traffic[c.path[c.k]] += dt;
     this.place(c);
-    c.alpha = Math.min(1, c.alpha + dt * 2.5, c.park ? 1 : (end - target) / 0.4);
+    c.alpha = Math.min(1, c.alpha + dt * 2.5, c.park ? 1 : (end - target) / FADE_RUN);
     if (target >= end - 1e-6) {
       if (!c.park) return false;
       this.vacate(c);
