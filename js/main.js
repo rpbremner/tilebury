@@ -7,11 +7,14 @@ const RECT_TOOL_COLORS = {
   water: 'rgba(70,150,230,0.45)',
   grass: 'rgba(130,200,90,0.45)',
   sand: 'rgba(240,210,120,0.5)',
+  raise: 'rgba(250,200,90,0.45)',
+  lower: 'rgba(170,120,80,0.45)',
+  level: 'rgba(120,170,240,0.45)',
   build: 'rgba(80,220,130,0.3)',
 };
 
 function loadSettings() {
-  const defaults = { sound: true, grid: false, dayNight: true, minimap: true };
+  const defaults = { sound: true, grid: false, dayNight: true, minimap: true, fires: true };
   try {
     return Object.assign(defaults, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
   } catch (e) {
@@ -42,6 +45,30 @@ function randomTreeDeco() {
   return treeDecoValue(1 + Math.floor(Math.random() * 3), species, Math.random() < 0.5 ? 0 : 1);
 }
 
+// Steps of ground moved by a list of corner changes [x, y, height, ...].
+function heightSteps(world, changes) {
+  const m = world.n + 1;
+  let steps = 0;
+  for (let i = 0; i < changes.length; i += 3) steps += Math.abs(changes[i + 2] - world.h[changes[i + 1] * m + changes[i]]);
+  return steps;
+}
+
+// Tiles that touch any changed corner, for previews.
+function changedTiles(world, changes) {
+  const n = world.n, seen = new Set(), out = [];
+  for (let i = 0; i < changes.length; i += 3) {
+    for (let dy = -1; dy <= 0; dy++) {
+      for (let dx = -1; dx <= 0; dx++) {
+        const x = changes[i] + dx, y = changes[i + 1] + dy;
+        if (x < 0 || y < 0 || x >= n || y >= n || seen.has(y * n + x)) continue;
+        seen.add(y * n + x);
+        out.push([x, y, true]);
+      }
+    }
+  }
+  return out;
+}
+
 class Game {
   constructor() {
     this.settings = loadSettings();
@@ -56,6 +83,8 @@ class Game {
     this.timeOfDay = 0.33;
     this.milestone = 0;
     this.tool = 'inspect';
+    this.groupTool = { homes: 'house', work: 'shop', services: 'park', land: 'trees' };
+    this.overlay = 'none';
     this.drag = null;
     this.hoverWorld = null;
     this.hoverScreen = null;
@@ -68,16 +97,18 @@ class Game {
     this.unsaved = false;
     this.saveTimer = 0;
     this.uiTimer = 0;
+    this.variantSalt = 0;
 
     this.sim = new Sim(this);
     this.cars = new Cars(this);
     this.particles = new Particles(this);
+    this.fires = new Fires(this);
     this.sfx = new Sfx();
     this.sfx.enabled = this.settings.sound;
     this.renderer = new Renderer(this.canvas, this);
 
     const loaded = this.loadGame();
-    if (!loaded) this.newCity({ name: GAME_TITLE, size: 'medium', style: 'river', mode: 'sandbox', seed: Math.floor(Math.random() * 1e6) });
+    if (!loaded) this.newCity({ name: GAME_TITLE, size: 'medium', style: 'river', relief: 'rolling', mode: 'sandbox', seed: Math.floor(Math.random() * 1e6) });
     this.ui = new UI(this);
     this.input = new Input(this, this.canvas);
     this.ui.onToolChanged();
@@ -97,7 +128,7 @@ class Game {
 
   newCity(opts) {
     const n = MAP_SIZES[opts.size] || 64;
-    this.world = World.generate(n, opts.seed >>> 0, opts.style);
+    this.world = World.generate(n, opts.seed >>> 0, opts.style, RELIEF[opts.relief] ? opts.relief : 'rolling');
     this.cityName = opts.name;
     this.mode = opts.mode === 'budget' ? 'budget' : 'sandbox';
     this.funds = this.mode === 'budget' ? START_FUNDS : 0;
@@ -110,17 +141,19 @@ class Game {
     this.sim.recompute();
     this.cars.clear();
     this.particles.clear();
+    this.fires.reset();
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.selectedId = 0;
     this.drag = null;
     const r = this.renderer;
     r.resize();
+    r.rot = 0;
     r.setZoomNow(clamp(r.fitZoom() * 1.7, 22, 56));
     r.centerOn(n / 2, n / 2);
     if (this.ui) {
       this.ui.showInspector(null);
-      this.ui.drawMinimap(true);
+      this.ui.onViewRotated();
       this.ui.update();
     }
     this.saveGame();
@@ -133,7 +166,7 @@ class Game {
       const data = {
         v: 1, name: this.cityName, mode: this.mode, funds: this.funds, month: this.month, year: this.year,
         timeOfDay: this.timeOfDay, milestone: this.milestone, tick: this.sim.tick,
-        camera: { u: r.camU, v: r.camV, zoom: r.targetZoom }, world: this.world.serialize(),
+        camera: { u: r.camU, v: r.camV, zoom: r.targetZoom, rot: r.rot }, world: this.world.serialize(),
       };
       localStorage.setItem(SAVE_KEY, JSON.stringify(data));
       this.unsaved = false;
@@ -151,6 +184,9 @@ class Game {
       const d = JSON.parse(raw);
       if (d.v !== 1) return false;
       this.world = World.deserialize(d.world);
+      this.cars.clear();
+      this.particles.clear();
+      this.fires.reset();
       this.cityName = d.name || GAME_TITLE;
       this.mode = d.mode === 'budget' ? 'budget' : 'sandbox';
       this.funds = +d.funds || 0;
@@ -165,8 +201,10 @@ class Game {
       const r = this.renderer;
       r.resize();
       if (d.camera) {
+        r.rot = (d.camera.rot | 0) & 3;
         r.setZoomNow(d.camera.zoom || 40);
-        r.camU = d.camera.u; r.camV = d.camera.v;
+        r.camU = +d.camera.u || 0;
+        r.camV = +d.camera.v || 0;
         r.clampCamera();
       } else {
         r.setZoomNow(40);
@@ -197,12 +235,13 @@ class Game {
     }, 'image/png');
   }
 
-  // ---- Settings, speed, time --------------------------------------------
+  // ---- Settings, speed, time, view --------------------------------------------
 
   setSetting(key, value) {
     this.settings[key] = value;
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings)); } catch (e) { /* storage unavailable */ }
     if (key === 'sound') this.sfx.enabled = value;
+    if (key === 'fires' && !value && this.fires) this.fires.extinguishAll();
     this.ui.applySettings();
     this.ui.update();
   }
@@ -216,6 +255,22 @@ class Game {
   }
 
   togglePause() { this.setSpeed(this.speedIndex === 0 ? (this.lastSpeed || 1) : 0); }
+
+  rotate(step) {
+    this.renderer.rotate(step);
+    this.ui.onViewRotated();
+    this.refreshCursor();
+  }
+
+  setOverlay(id) {
+    this.overlay = id;
+    this.ui.onOverlayChanged();
+  }
+
+  cycleOverlay() {
+    const ids = OVERLAYS.map(o => o.id);
+    this.setOverlay(ids[(ids.indexOf(this.overlay) + 1) % ids.length]);
+  }
 
   nightFactor() {
     if (!this.settings.dayNight) return 0;
@@ -236,25 +291,27 @@ class Game {
   // ---- Tools ---------------------------------------------------------------
 
   setTool(id) {
-    if (!TOOL_BY_ID[id]) return;
+    const t = TOOL_BY_ID[id];
+    if (!t) return;
     this.drag = null;
     this.tool = id;
+    if (this.groupTool[t.group]) this.groupTool[t.group] = id;
     if (id !== 'inspect') this.select(0);
     this.ui.onToolChanged();
     this.refreshCursor();
   }
 
   escape() {
-    if (!this.ui.$('menu').classList.contains('hidden')) { this.ui.toggleMenu(false); return; }
+    if (this.ui.closePopups()) return;
     if (this.drag) { this.cancelDrag(); return; }
     if (this.selectedId) { this.select(0); return; }
     this.setTool('inspect');
   }
 
+  // Top-left tile of the footprint centred under the pointer.
   anchor(t, w) {
-    const size = t.building ? BUILDINGS[t.building].size : 1;
-    if (size === 2) return { x: Math.round(w.x - 1), y: Math.round(w.y - 1) };
-    return { x: Math.floor(w.x), y: Math.floor(w.y) };
+    const off = ((t.building ? BUILDINGS[t.building].size : 1) - 1) / 2;
+    return { x: Math.floor(w.x - off), y: Math.floor(w.y - off) };
   }
 
   setHover(w, screen) {
@@ -297,17 +354,22 @@ class Game {
 
   refreshCursor() {
     if (!this.ui) return;
-    const plan = this.currentPlan();
-    this.ui.updateCursor(plan, this.hoverScreen);
+    this.planCache = null;
+    this.ui.updateCursor(this.currentPlan(), this.hoverScreen);
   }
 
   // Plan for the drag in progress, or for a single click at the hovered tile.
   currentPlan() {
-    if (this.drag) return this.plan(this.drag);
+    if (this.planCache && this.planCache.version === this.world.version) return this.planCache.plan;
+    let plan = null;
     const t = TOOL_BY_ID[this.tool];
-    if (!this.hoverWorld || t.mode === 'pan') return null;
-    const a = this.anchor(t, this.hoverWorld);
-    return this.plan({ tool: t.id, sx: a.x, sy: a.y, ex: a.x, ey: a.y }, true);
+    if (this.drag) plan = this.plan(this.drag);
+    else if (this.hoverWorld && t.mode !== 'pan') {
+      const a = this.anchor(t, this.hoverWorld);
+      plan = this.plan({ tool: t.id, sx: a.x, sy: a.y, ex: a.x, ey: a.y }, true);
+    }
+    this.planCache = { version: this.world.version, plan };
+    return plan;
   }
 
   // Works out what a tool action would do, its cost and its preview.
@@ -318,6 +380,7 @@ class Game {
       if (p.count > 0 && p.cost > 0 && budget) p.label = `${p.summary} \u00b7 ${fmtMoney(p.cost)}`;
       else if (p.count > 0) p.label = p.summary;
       else p.label = hover ? '' : p.reason || '';
+      if (p.count > 0 && p.note) p.label += ` \u00b7 ${p.note}`;
       if (budget && p.cost > this.funds) { p.label = `${fmtMoney(p.cost)}: not enough money`; p.bad = true; }
       if (!p.count && p.reason) p.bad = true;
       if (hover) {
@@ -331,18 +394,15 @@ class Game {
 
     if (t.id === 'road') {
       const path = lPath(d.sx, d.sy, d.ex, d.ey).filter(([x, y]) => w.inside(x, y));
-      const tiles = [], blocked = [];
-      let cost = 0;
-      for (const [x, y] of path) {
-        const k = y * n + x;
-        if (w.bld[k]) blocked.push([x, y]);
-        else if (!w.road[k]) { tiles.push([x, y]); cost += w.terrain[k] === TERRAIN.WATER ? BRIDGE_COST : ROAD_COST; }
-      }
       if (!path.length) return null;
+      const g = planRoadGrades(w, path);
+      let cost = heightSteps(w, g.changes) * TERRAFORM_COST;
+      for (const [x, y] of g.tiles) cost += w.terrain[y * n + x] === TERRAIN.WATER ? BRIDGE_COST : ROAD_COST;
       return finish({
-        kind: 'road', path, blocked, tiles, cost, count: tiles.length,
-        summary: `${tiles.length} road tile${tiles.length === 1 ? '' : 's'}`,
-        reason: blocked.length ? 'Buildings are in the way' : (hover ? '' : 'Road already here'),
+        kind: 'road', path, blocked: g.blocked, tiles: g.tiles, changes: g.changes, cost, count: g.tiles.length,
+        summary: `${g.tiles.length} road tile${g.tiles.length === 1 ? '' : 's'}`,
+        note: g.blocked.length ? `${g.blocked.length} can\u2019t be built` : '',
+        reason: g.blocked.length ? g.reason : (hover ? '' : 'Road already here'),
       });
     }
 
@@ -358,6 +418,40 @@ class Game {
     // Rectangle tools.
     const x0 = clamp(Math.min(d.sx, d.ex), 0, n - 1), x1 = clamp(Math.max(d.sx, d.ex), 0, n - 1);
     const y0 = clamp(Math.min(d.sy, d.ey), 0, n - 1), y1 = clamp(Math.max(d.sy, d.ey), 0, n - 1);
+
+    if (t.id === 'raise' || t.id === 'lower' || t.id === 'level') {
+      const target = Math.round((tileMin(w, clamp(d.sx, 0, n - 1), clamp(d.sy, 0, n - 1)) + tileMax(w, clamp(d.sx, 0, n - 1), clamp(d.sy, 0, n - 1))) / 2);
+      const changes = planTerraform(w, t.id, x0, y0, x1, y1, target);
+      const steps = heightSteps(w, changes);
+      return finish({
+        kind: 'rect', x0, y0, x1, y1, tiles: changedTiles(w, changes), changes, color: RECT_TOOL_COLORS[t.id],
+        cost: steps * t.cost, count: steps, summary: `${steps} step${steps === 1 ? '' : 's'} of ground`,
+        reason: steps ? '' : (t.id === 'level' ? 'Already level' : 'Nothing can move here'),
+      });
+    }
+
+    if (t.id === 'water') {
+      const tiles = [], cand = [];
+      let reason = '';
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const k = y * n + x;
+          if (w.bld[k]) { tiles.push([x, y, false]); reason = 'Clear buildings first'; } else if (w.terrain[k] !== TERRAIN.WATER) cand.push([x, y]);
+        }
+      }
+      const pw = cand.length ? planWaterTerrain(w, cand) : { ok: [], blocked: [], changes: [] };
+      for (const [x, y] of pw.ok) tiles.push([x, y, true]);
+      for (const [x, y] of pw.blocked) tiles.push([x, y, false]);
+      if (pw.blocked.length) reason = 'Roads or buildings hold the ground up here';
+      if (!pw.ok.length && !reason && !hover) reason = 'Nothing to change';
+      const count = pw.ok.length;
+      return finish({
+        kind: 'rect', x0, y0, x1, y1, tiles, changes: pw.changes, waterTiles: pw.ok, color: RECT_TOOL_COLORS.water,
+        cost: count * t.cost + heightSteps(w, pw.changes) * TERRAFORM_COST, count,
+        summary: `${count} tile${count === 1 ? '' : 's'}`, reason,
+      });
+    }
+
     const tiles = [], ghosts = [];
     let cost = 0, count = 0, reason = '';
     const def = t.building ? BUILDINGS[t.building] : null;
@@ -368,21 +462,15 @@ class Game {
         let ok = 0;
         if (def) {
           const why = w.canPlace(t.building, x, y);
-          if (!why) { ok = 1; cost += def.cost; ghosts.push({ type: t.building, x, y, variant: this.previewVariant(t.building, x, y) }); }
-          else { ok = -1; reason = why; }
+          if (!why) { ok = 1; cost += def.cost; ghosts.push({ type: t.building, x, y, variant: this.previewVariant(t.building, x, y) }); } else { ok = -1; reason = why; }
         } else if (t.id === 'bulldoze') {
-          if (occupied) { ok = 1; removeIds.add(w.bld[k]); }
-          else if (w.road[k] || w.deco[k]) ok = 1;
+          if (occupied) { ok = 1; removeIds.add(w.bld[k]); } else if (w.road[k] || w.deco[k]) ok = 1;
         } else if (t.id === 'trees') {
           if (ter !== TERRAIN.WATER && !occupied && !w.road[k] && !isTreeDeco(w.deco[k])) { ok = 1; cost += t.cost; }
-        } else if (t.id === 'water') {
-          if (occupied) { ok = -1; reason = 'Clear buildings first'; }
-          else if (ter !== TERRAIN.WATER) { ok = 1; cost += t.cost; }
         } else if (t.id === 'grass') {
           if (ter !== TERRAIN.GRASS && !occupied) { ok = 1; cost += t.cost; }
         } else if (t.id === 'sand') {
-          if (occupied) { ok = -1; reason = 'Clear buildings first'; }
-          else if (ter !== TERRAIN.SAND) { ok = 1; cost += t.cost; }
+          if (occupied) { ok = -1; reason = 'Clear buildings first'; } else if (ter !== TERRAIN.SAND) { ok = 1; cost += t.cost; }
         }
         if (ok !== 0) tiles.push([x, y, ok > 0]);
         if (ok > 0) count++;
@@ -403,7 +491,7 @@ class Game {
 
   // Stable "random" variant for previews so the ghost matches the placed building.
   previewVariant(type, x, y) {
-    return hashInt(x, y, type * 7919 + (this.variantSalt || 0)) & 255;
+    return hashInt(x, y, type * 7919 + this.variantSalt) & 255;
   }
 
   getPreview() {
@@ -413,6 +501,11 @@ class Game {
       return { kind: 'hover', x: plan.x0, y: plan.y0, size: 1, ok: true };
     }
     return plan;
+  }
+
+  applyHeights(changes) {
+    const w = this.world, m = w.n + 1;
+    for (let i = 0; i < changes.length; i += 3) w.h[changes[i + 1] * m + changes[i]] = changes[i + 2];
   }
 
   commit(d) {
@@ -430,20 +523,22 @@ class Game {
     }
     this.pushUndo();
     const w = this.world, n = w.n;
-    let terrainChanged = false;
     if (t.id === 'road') {
+      this.applyHeights(p.changes);
       for (const [x, y] of p.tiles) w.addRoad(x, y);
+      w.version++;
+      if (p.blocked.length) this.ui.toast(`${p.reason}: ${p.blocked.length} tile${p.blocked.length === 1 ? '' : 's'} left out`, 'warn');
       this.sfx.play('road');
     } else if (t.id === 'bulldoze') {
       for (const id of p.removeIds) {
         const b = w.removeBuilding(id);
-        if (b) this.particles.burst(b.x, b.y, b.size, 8 + b.size * 6);
+        if (b) this.particles.burst(b, 8 + b.size * 6);
         if (this.selectedId === id) this.select(0);
       }
       for (const [x, y, ok] of p.tiles) {
         if (!ok) continue;
         const k = y * n + x;
-        if (w.road[k] || w.deco[k]) { w.road[k] = 0; w.deco[k] = 0; this.particles.burst(x, y, 1, 3); }
+        if (w.road[k] || w.deco[k]) { w.road[k] = 0; w.deco[k] = 0; this.particles.burstTile(x, y, 3); }
       }
       w.version++;
       this.sfx.play('bulldoze');
@@ -451,22 +546,32 @@ class Game {
       if (t.mode === 'single') {
         const b = w.addBuilding(t.building, p.x, p.y, p.variant, 0);
         b.born = this.clock;
-        this.particles.burst(b.x, b.y, b.size, 14);
+        this.particles.burst(b, 14);
       } else {
         for (const g of p.ghosts) {
           const b = w.addBuilding(g.type, g.x, g.y, g.variant, 0);
           b.born = this.clock + (Math.abs(g.x - p.x0) + Math.abs(g.y - p.y0)) * 0.03;
-          this.particles.burst(b.x, b.y, 1, 4);
+          this.particles.burst(b, 4);
         }
       }
-      this.variantSalt = (this.variantSalt || 0) + 1;
+      this.variantSalt++;
       this.sfx.play('place');
+    } else if (t.id === 'raise' || t.id === 'lower' || t.id === 'level') {
+      this.applyHeights(p.changes);
+      w.version++;
+      this.sfx.play('terrain');
+    } else if (t.id === 'water') {
+      this.applyHeights(p.changes);
+      for (const [x, y] of p.waterTiles) { const k = y * n + x; w.terrain[k] = TERRAIN.WATER; w.deco[k] = 0; }
+      w.computeWaterDist();
+      w.version++;
+      this.sfx.play('terrain');
     } else {
+      let terrainChanged = false;
       for (const [x, y, ok] of p.tiles) {
         if (!ok) continue;
         const k = y * n + x;
         if (t.id === 'trees') w.deco[k] = randomTreeDeco();
-        else if (t.id === 'water') { w.terrain[k] = TERRAIN.WATER; w.deco[k] = 0; terrainChanged = true; }
         else if (t.id === 'grass') { w.terrain[k] = TERRAIN.GRASS; terrainChanged = true; }
         else if (t.id === 'sand') { w.terrain[k] = TERRAIN.SAND; if (isTreeDeco(w.deco[k])) w.deco[k] = 0; terrainChanged = true; }
       }
@@ -483,6 +588,7 @@ class Game {
     this.sim.recompute();
     this.unsaved = true;
     this.saveTimer = Math.min(this.saveTimer, 3);
+    this.planCache = null;
     if (this.selectedId && !this.world.buildings.has(this.selectedId)) this.select(0);
     this.ui.update();
   }
@@ -510,7 +616,7 @@ class Game {
     if (!b) return;
     this.pushUndo();
     this.world.removeBuilding(b.id);
-    this.particles.burst(b.x, b.y, b.size, 8 + b.size * 6);
+    this.particles.burst(b, 8 + b.size * 6);
     this.sfx.play('bulldoze');
     this.select(0);
     this.afterChange();
@@ -566,6 +672,7 @@ class Game {
       if (this.settings.dayNight) this.timeOfDay = (this.timeOfDay + gameDt / DAY_LENGTH) % 1;
     }
     this.cars.update(gameDt);
+    this.fires.update(dt, gameDt);
     this.particles.update(dt, gameDt);
     this.uiTimer -= dt;
     if (this.uiTimer <= 0) { this.uiTimer = 0.25; this.ui.update(); }

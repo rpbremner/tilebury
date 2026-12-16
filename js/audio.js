@@ -81,6 +81,16 @@ class Sfx {
       case 'milestone':
         [523, 659, 784, 1047].forEach((f, i) => this.tone(f, 0.16, 'triangle', 0.35, null, i * 0.09));
         break;
+      case 'alarm':
+        for (let i = 0; i < 3; i++) {
+          this.tone(960, 0.16, 'square', 0.1, null, i * 0.36);
+          this.tone(720, 0.16, 'square', 0.1, null, i * 0.36 + 0.18);
+        }
+        break;
+      case 'collapse':
+        this.noise(0.9, 0.7, 380);
+        this.tone(90, 0.6, 'sawtooth', 0.12, 40);
+        break;
     }
   }
 }

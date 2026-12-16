@@ -93,7 +93,7 @@ kbd {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  max-width: calc(100% - 300px);
+  max-width: calc(100% - 420px);
   pointer-events: none;
 }
 #hud > * { pointer-events: auto; }
@@ -227,6 +227,58 @@ kbd {
 .tool .icon { width: 26px; height: 26px; margin-bottom: 7px; }
 .tool .label { font-size: 10.5px; line-height: 1.1; opacity: 0.88; white-space: nowrap; }
 .tool .key { position: absolute; top: 3px; right: 5px; font-size: 9.5px; font-weight: 700; opacity: 0.45; }
+.tool .pic { display: flex; align-items: flex-end; justify-content: center; height: 40px; pointer-events: none; }
+/* Category buttons open a flyout of tools above the toolbar. */
+.tool.cat::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  border: 4px solid transparent;
+  border-top-width: 0;
+  border-bottom-color: currentColor;
+  opacity: 0.5;
+}
+.tool.cat.open { background: rgba(255, 255, 255, 0.14); }
+
+#flyout {
+  position: fixed;
+  z-index: 45;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px;
+  max-width: calc(100vw - 16px);
+}
+#flyout.list { flex-direction: column; flex-wrap: nowrap; gap: 2px; min-width: 190px; }
+.ov-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+}
+.ov-item:hover { background: rgba(255, 255, 255, 0.08); }
+.ov-item.active { background: var(--accent-soft); border-color: var(--accent); }
+.ov-item .sw { flex: none; width: 30px; height: 10px; border-radius: 5px; border: 1px solid rgba(255, 255, 255, 0.25); }
+
+#legend {
+  position: fixed;
+  left: calc(12px + var(--safe-left));
+  bottom: calc(156px + var(--safe-bottom));
+  width: 210px;
+  padding: 8px 12px 9px;
+  font-size: 12px;
+  pointer-events: none;
+}
+#legend b { display: block; margin-bottom: 5px; font-size: 12.5px; }
+.lg-bar { display: block; height: 8px; border-radius: 4px; }
+.lg-ends { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--muted); }
 
 #toolHint {
   position: fixed;
@@ -238,6 +290,8 @@ kbd {
   color: #d6e0e8;
   pointer-events: none;
 }
+/* The tooltips in an open flyout say more than the hint does. */
+.flyout-open #toolHint { display: none; }
 
 #tooltip {
   position: fixed;
@@ -288,12 +342,14 @@ kbd {
 .insp-row b { font-variant-numeric: tabular-nums; color: var(--text); }
 .meter { height: 6px; margin-top: 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.1); overflow: hidden; }
 .meter i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, #3fb594, #8fe3a8); transition: width 0.3s; }
+.meter.bad i { background: linear-gradient(90deg, #e8b44a, #e8604f); }
 .factors { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 12px; }
 .chip { font-size: 11.5px; padding: 3px 9px; border-radius: 999px; }
 .chip.good { background: rgba(80, 200, 120, 0.16); color: var(--good); }
 .chip.bad { background: rgba(240, 100, 85, 0.17); color: var(--bad); }
 .insp-note { margin-top: 10px; font-size: 12.5px; color: #c4d0da; }
 .insp-note:empty { display: none; }
+.insp-note[data-alert="1"] { color: var(--bad); font-weight: 600; }
 button.danger {
   width: 100%;
   margin-top: 12px;
@@ -411,14 +467,16 @@ table.keys { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.keys td { padding: 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
 table.keys td:first-child { white-space: nowrap; color: var(--muted); }
 table.keys.tools td:nth-child(2) { width: 1%; white-space: nowrap; }
+table.keys tr.grp td { padding-top: 12px; color: var(--text); font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
 
 .noscript { position: fixed; inset: 0; display: grid; place-items: center; font-size: 18px; }
 
 /* ---- Small screens ---- */
 
-@media (max-width: 1500px) {
-  /* Keep the minimap clear of the centred toolbar. */
+@media (max-width: 1000px) {
+  /* Keep the minimap clear of the centred toolbar, and the legend clear of the flyouts. */
   #minimapPanel { bottom: calc(96px + var(--safe-bottom)); }
+  #legend { bottom: calc(184px + var(--safe-bottom)); }
 }
 
 @media (max-width: 860px) {
@@ -431,6 +489,8 @@ table.keys.tools td:nth-child(2) { width: 1%; white-space: nowrap; }
   #minimapPanel { display: none; }
   #menu { top: calc(54px + var(--safe-top)); right: calc(8px + var(--safe-right)); }
   #inspector { top: auto; bottom: calc(92px + var(--safe-bottom)); right: calc(8px + var(--safe-right)); left: calc(8px + var(--safe-left)); width: auto; }
+  #legend { left: calc(8px + var(--safe-left)); bottom: calc(92px + var(--safe-bottom)); width: 190px; }
+  #inspector:not(.hidden) ~ #legend { display: none; }
   #toolbar { bottom: calc(8px + var(--safe-bottom)); max-width: calc(100% - 16px); }
   .tool { width: 54px; height: 60px; }
   #toasts { top: calc(150px + var(--safe-top)); }
@@ -440,4 +500,19 @@ table.keys.tools td:nth-child(2) { width: 1%; white-space: nowrap; }
   #cityPanel { display: none; }
   .icon-btn { width: 33px; height: 33px; }
   #stNet { display: none; }
+  /* Icons only on the toolbar; the flyouts keep their labels. */
+  #toolbar { gap: 4px; padding: 4px; }
+  #toolbar .tool-group { gap: 3px; padding-right: 4px; }
+  #toolbar .tool { width: 40px; height: 42px; padding: 0; justify-content: center; }
+  #toolbar .tool .label, #toolbar .tool .key { display: none; }
+  #toolbar .tool .icon { width: 24px; height: 24px; margin: 0; }
+  #toolbar .tool .pic { height: auto; }
+  #toolbar .tool .thumb { width: 34px; height: 30px; }
+  #inspector { bottom: calc(68px + var(--safe-bottom)); }
+  #legend { bottom: calc(68px + var(--safe-bottom)); }
+}
+
+@media (max-width: 380px) {
+  #btnRotL { display: none; }
+  #toolbar .tool { width: 36px; }
 }

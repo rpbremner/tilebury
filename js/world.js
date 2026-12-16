@@ -19,6 +19,8 @@ class World {
     this.nextId = 1;
     this.shade = new Uint8Array(len);       // cosmetic colour variation, derived from the seed
     this.waterDist = new Uint8Array(len);   // water tiles: steps to the nearest land
+    this.h = new Uint8Array((n + 1) * (n + 1));  // corner heights in steps (see terrain.js)
+    this.relief = 'flat';
     this.version = 0;                       // bumped on every structural change
     this.computeShade();
   }
@@ -73,8 +75,8 @@ class World {
   // ---- Placement rules -------------------------------------------------
 
   // Returns null when the building fits, otherwise a short reason.
-  canPlace(type, x, y) {
-    const s = BUILDINGS[type].size;
+  canPlace(type, x, y, size) {
+    const s = size || BUILDINGS[type].size;
     for (let j = 0; j < s; j++) {
       for (let i = 0; i < s; i++) {
         const tx = x + i, ty = y + j;
@@ -85,14 +87,18 @@ class World {
         if (this.road[k]) return 'A road is in the way';
       }
     }
+    const [lo, hi] = footprintRange(this, x, y, s);
+    if (hi - lo > 1) return 'Too steep: level the ground first';
     return null;
   }
 
-  addBuilding(type, x, y, variant, occ) {
+  addBuilding(type, x, y, variant, occ, size) {
     const def = BUILDINGS[type];
+    const s = size || def.size;
     const b = {
-      id: this.nextId++, type, x, y, size: def.size, variant: variant | 0,
+      id: this.nextId++, type, x, y, size: s, variant: variant | 0,
       occ: occ | 0, happy: 60, road: false, born: -1e9,
+      base: footprintRange(this, x, y, s)[1], fire: 0, burn: 0, crime: 0,
     };
     for (let j = 0; j < b.size; j++) {
       for (let i = 0; i < b.size; i++) {
@@ -153,7 +159,7 @@ class World {
 
   snapshot() {
     return {
-      terrain: this.terrain.slice(), deco: this.deco.slice(), road: this.road.slice(),
+      terrain: this.terrain.slice(), deco: this.deco.slice(), road: this.road.slice(), h: this.h.slice(),
       buildings: [...this.buildings.values()].map(b => ({ ...b })), nextId: this.nextId,
     };
   }
@@ -162,6 +168,7 @@ class World {
     this.terrain.set(s.terrain);
     this.deco.set(s.deco);
     this.road.set(s.road);
+    this.h.set(s.h);
     this.bld.fill(0);
     this.buildings.clear();
     for (const src of s.buildings) {
@@ -176,10 +183,11 @@ class World {
     this.version++;
   }
 
+  // Ruins store the type of the building that burned down as their variant, which gives their size.
   serialize() {
     return {
-      n: this.n, seed: this.seed, style: this.style,
-      terrain: bytesToB64(this.terrain), deco: bytesToB64(this.deco), road: bytesToB64(this.road),
+      n: this.n, seed: this.seed, style: this.style, relief: this.relief,
+      terrain: bytesToB64(this.terrain), deco: bytesToB64(this.deco), road: bytesToB64(this.road), h: bytesToB64(this.h),
       buildings: [...this.buildings.values()].map(b => [b.type, b.x, b.y, b.variant, b.occ]),
     };
   }
@@ -192,8 +200,17 @@ class World {
     w.terrain.set(terrain);
     w.deco.set(deco);
     w.road.set(road);
+    // Cities saved before hills existed have no heights and stay flat.
+    if (o.h) {
+      const h = b64ToBytes(o.h);
+      if (h.length !== w.h.length) throw new Error('Corrupt save');
+      w.h.set(h);
+      w.relief = RELIEF[o.relief] ? o.relief : 'rolling';
+    }
     for (const [type, x, y, variant, occ] of o.buildings) {
-      if (BUILDINGS[type] && w.canPlace(type, x, y) === null) w.addBuilding(type, x, y, variant, occ);
+      if (!BUILDINGS[type]) continue;
+      const size = type === BT.RUINS ? (BUILDINGS[variant] ? BUILDINGS[variant].size : 1) : BUILDINGS[type].size;
+      if (w.canPlace(type, x, y, size) === null) w.addBuilding(type, x, y, variant, occ, size);
     }
     w.computeWaterDist();
     return w;
@@ -201,7 +218,7 @@ class World {
 
   // ---- Landscape generation --------------------------------------------
 
-  static generate(n, seed, style) {
+  static generate(n, seed, style, relief) {
     const w = new World(n, seed, style);
     const rnd = mulberry32(seed ^ 0x51F15E);
     const hN = makeNoise(seed ^ 0x1001), wN = makeNoise(seed ^ 0x2002);
@@ -237,6 +254,7 @@ class World {
     if (style === 'river') w.carveRiver(rnd, wN);
     w.removeSpecks();
     w.computeWaterDist();
+    generateHeights(w, seed, relief);
 
     // Distance from water for land tiles, to place beaches.
     const landDist = new Uint8Array(len).fill(255);

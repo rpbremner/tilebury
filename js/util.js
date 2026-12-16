@@ -121,3 +121,15 @@ function b64ToBytes(b64) {
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
   return out;
 }
+
+// View rotation in quarter turns (0-3). A point (x, y) of an n-by-n square maps to view space,
+// where the renderer always draws +a toward the lower right and +b toward the lower left.
+function rotX(r, n, x, y) { return r === 0 ? x : (r === 1 ? n - y : (r === 2 ? n - x : y)); }
+function rotY(r, n, x, y) { return r === 0 ? y : (r === 1 ? x : (r === 2 ? n - y : n - x)); }
+function unrotX(r, n, a, b) { return r === 0 ? a : (r === 1 ? b : (r === 2 ? n - a : n - b)); }
+function unrotY(r, n, a, b) { return r === 0 ? b : (r === 1 ? n - a : (r === 2 ? n - b : a)); }
+// View-space origin (lowest corner) of the s-by-s square whose world origin is (x, y), and back.
+function rotRectX(r, n, x, y, s) { return r === 0 ? x : (r === 1 ? n - y - s : (r === 2 ? n - x - s : y)); }
+function rotRectY(r, n, x, y, s) { return r === 0 ? y : (r === 1 ? x : (r === 2 ? n - y - s : n - x - s)); }
+function unrotRectX(r, n, a, b, s) { return r === 0 ? a : (r === 1 ? b : (r === 2 ? n - a - s : n - b - s)); }
+function unrotRectY(r, n, a, b, s) { return r === 0 ? b : (r === 1 ? n - a - s : (r === 2 ? n - b - s : a)); }
