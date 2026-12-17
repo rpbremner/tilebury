@@ -172,3 +172,12 @@ const OVERLAYS = [
   { id: 'fire', name: 'Fire cover' },
   { id: 'happy', name: 'Happiness' },
 ];
+
+// Background music, played in this order. The files are as mastered (about -15 LUFS, close to the
+// level Spotify plays at), which is the music at 100% volume; the default is 50%, 10 dB lower.
+const MUSIC_TRACKS = [
+  { name: 'Meditative Drift', src: 'music/meditative-drift.mp3' },
+  { name: 'Liminal Drift', src: 'music/liminal-drift.mp3' },
+  { name: 'Gentle Drift', src: 'music/gentle-drift.mp3' },
+];
+const MUSIC_GAP = 4;          // seconds of silence between songs

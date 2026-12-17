@@ -22,6 +22,7 @@ No build step and no dependencies: plain HTML, CSS and JavaScript drawn on a `<c
 - **Data views**: colour the map by traffic, crime, police cover, fire cover or happiness.
 - **Two modes**: Sandbox (unlimited money) or Budget (start with $30,000; taxes and upkeep are settled monthly).
 - **Living city**: cars, patrol cars and fire engines with flashing lights, smoke and flames, and a day and night cycle with lit windows and street lights.
+- **Music**: three songs that play in turn, set below the sound effects by default. The menu has volume sliders for music and sound effects, and lets you turn the music off or change songs.
 - **Quality of life**: undo/redo, building inspector, a minimap that turns with the view, autosave in the browser, screenshots, and mouse, keyboard and touch support. Cities saved by earlier versions still load, on flat ground.
 
 ## Controls
@@ -38,6 +39,7 @@ No build step and no dependencies: plain HTML, CSS and JavaScript drawn on a `<c
 | Undo / redo | `Ctrl`+`Z` / `Ctrl`+`Y` |
 | Pause | `Space` |
 | Grid lines | `G` |
+| Music on or off | `M` (volumes and songs are in the menu) |
 | Demolish selected building | `Delete` |
 | Help | `H` |
 
@@ -78,10 +80,13 @@ js/render.js      Camera, view rotation and canvas renderer
 js/sim.js         Road networks, population, jobs, happiness, crime, services, demand and budget
 js/agents.js      Traffic, police patrols, fire engines and particles
 js/fire.js        Fires: outbreaks, spread, fire engine call-outs and ruins
-js/audio.js       Synthesised sound effects (Web Audio)
+js/audio.js       Synthesised sound effects (Web Audio) and the music player
 js/input.js       Mouse, touch and keyboard
 js/ui.js          HUD, toolbar and tool menus, data views, inspector, minimap and dialogs
 js/main.js        Game state, tools, undo/redo, saving and the main loop
+music/            Background music (MP3)
 ```
 
-Tuning lives in `js/config.js`: building costs, capacities and sizes, tool costs, starting funds, taxes, upkeep and game speed. Traffic and fire settings are at the top of `js/agents.js` and `js/fire.js`; the crime and happiness weights are in `Sim.step` in `js/sim.js`.
+Tuning lives in `js/config.js`: building costs, capacities and sizes, tool costs, starting funds, taxes, upkeep and game speed, plus the music's song list and the pause between songs. Traffic and fire settings are at the top of `js/agents.js` and `js/fire.js`; the crime and happiness weights are in `Sim.step` in `js/sim.js`.
+
+The music files are as mastered, about as loud as Spotify plays music; that is 100% on the music slider, and the default is 50%. The sound effects start at 75%. Safari on iPhone ignores the volume of audio elements, so there the music plays at 100% and the menu leaves out its slider.

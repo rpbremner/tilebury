@@ -123,8 +123,11 @@ class Input {
       if (key === 'Escape') game.ui.closeModal();
       return;
     }
-    // Shortcuts work everywhere except while typing; Space still toggles a focused menu switch.
-    if (tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && (t.type !== 'checkbox' || key === ' '))) return;
+    // Shortcuts work everywhere except while typing. Space still toggles a focused menu switch, and
+    // the arrow, Home, End and Page keys still move a focused volume slider.
+    const type = tag === 'INPUT' ? t.type : '';
+    if (tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && type !== 'checkbox' && type !== 'range') ||
+      (type === 'checkbox' && key === ' ') || (type === 'range' && /^(Arrow|Page)|^(Home|End)$/.test(key))) return;
     if ((e.ctrlKey || e.metaKey) && lower === 'z') { e.preventDefault(); if (e.shiftKey) game.redo(); else game.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && lower === 'y') { e.preventDefault(); game.redo(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -143,6 +146,7 @@ class Input {
       return;
     }
     if (lower === 'g') { game.toggleSetting('grid'); return; }
+    if (lower === 'm') { game.toggleMusic(); return; }
     if (lower === 'h') { game.ui.openModal('help'); return; }
     if (lower === 'q') { game.rotate(-1); return; }
     if (lower === 'e') { game.rotate(1); return; }

@@ -38,6 +38,10 @@ const ICONS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7v.4"/><circle class="f" cx="12" cy="17" r="1.1"/>',
   trash: '<path d="M4 7h16M9 7V4.5h6V7M6 7l1 13h10l1-13"/>',
+  note: '<path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
+  volume: '<path class="f" d="M3.5 9.5h4L12.5 5v14l-5-4.5h-4z"/><path d="M16 9a4.5 4.5 0 0 1 0 6M18.8 6.2a8.5 8.5 0 0 1 0 11.6"/>',
+  chevl: '<path d="m14.5 6-6 6 6 6"/>',
+  chevr: '<path d="m9.5 6 6 6-6 6"/>',
 };
 
 function svgIcon(name) {
@@ -504,14 +508,55 @@ class UI {
       menu.appendChild(b);
     }
     menu.appendChild(Object.assign(document.createElement('div'), { className: 'menu-sep' }));
-    const toggles = [['grid', 'Grid lines (G)'], ['dayNight', 'Day & night cycle'], ['fires', 'Fires'], ['sound', 'Sound effects'], ['minimap', 'Minimap']];
-    for (const [key, label] of toggles) {
+    const toggles = [['grid', 'Grid lines (G)'], ['dayNight', 'Day & night cycle'], ['fires', 'Fires'], ['sound', 'Sound effects', 'sfxLevel'], ['music', 'Music (M)', 'musicLevel'], ['minimap', 'Minimap']];
+    for (const [key, label, volume] of toggles) {
       const l = document.createElement('label');
       l.className = 'menu-toggle';
       l.innerHTML = `<span>${label}</span><input type="checkbox" data-setting="${key}"><i class="switch"></i>`;
       l.querySelector('input').addEventListener('change', (e) => this.game.setSetting(key, e.target.checked));
       menu.appendChild(l);
+      if (volume) menu.appendChild(this.buildVolume(volume, key, key === 'sound' ? 'Sound effects volume' : 'Music volume'));
+      if (key === 'music') menu.appendChild(this.buildSongPicker());
     }
+  }
+
+  // A volume slider under its on/off switch. Dragging changes the level at once; letting go saves
+  // it and, for sound effects, plays one so the new level can be heard.
+  buildVolume(key, sw, name) {
+    const row = document.createElement('div');
+    row.className = 'menu-volume';
+    row.dataset.volume = key;
+    row.dataset.switch = sw;
+    row.innerHTML = `${svgIcon('volume')}<input type="range" min="0" max="100" step="5" aria-label="${name}"><output aria-hidden="true"></output>`;
+    const input = row.querySelector('input'), out = row.querySelector('output');
+    input.addEventListener('input', () => { this.game.setVolume(key, input.value, false); out.textContent = `${input.value}%`; });
+    input.addEventListener('change', () => {
+      this.game.setVolume(key, input.value, true);
+      if (key === 'sfxLevel') this.game.sfx.play('place');
+    });
+    if (key === 'musicLevel' && this.game.music.fixedVolume) row.classList.add('hidden');
+    return row;
+  }
+
+  // The current song, with buttons to step through the others.
+  buildSongPicker() {
+    const row = document.createElement('div');
+    row.className = 'menu-song';
+    row.setAttribute('role', 'group');
+    row.setAttribute('aria-label', 'Song');
+    row.innerHTML = `<button type="button" class="icon-btn" data-step="-1" title="Previous song" aria-label="Previous song">${svgIcon('chevl')}</button>` +
+      `<span class="song">${svgIcon('note')}<span class="song-name" aria-live="polite"></span></span>` +
+      `<button type="button" class="icon-btn" data-step="1" title="Next song" aria-label="Next song">${svgIcon('chevr')}</button>`;
+    for (const b of row.querySelectorAll('button')) b.addEventListener('click', () => this.game.music.select(this.game.music.track + Number(b.dataset.step)));
+    return row;
+  }
+
+  onMusicChanged() {
+    const row = this.$('menu').querySelector('.menu-song'), on = !!this.game.settings.music;
+    this.setText('song', row.querySelector('.song-name'), this.game.music.name);
+    row.title = `Song ${this.game.music.track + 1} of ${MUSIC_TRACKS.length}`;
+    row.classList.toggle('off', !on);
+    for (const b of row.querySelectorAll('button')) b.disabled = !on;
   }
 
   toggleMenu(force) {
@@ -525,6 +570,14 @@ class UI {
   applySettings() {
     const s = this.game.settings;
     for (const input of this.$('menu').querySelectorAll('input[data-setting]')) input.checked = !!s[input.dataset.setting];
+    for (const row of this.$('menu').querySelectorAll('.menu-volume')) {
+      const input = row.querySelector('input'), on = !!s[row.dataset.switch], value = s[row.dataset.volume];
+      input.value = value;
+      input.disabled = !on;
+      row.querySelector('output').textContent = `${value}%`;
+      row.classList.toggle('off', !on);
+    }
+    this.onMusicChanged();
     this.$('minimapPanel').classList.toggle('hidden', !s.minimap);
     if (s.minimap) this.drawMinimap(true);
   }
@@ -774,6 +827,7 @@ class UI {
         <tr><td>Undo / redo</td><td colspan="2"><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td></tr>
         <tr><td>Pause</td><td colspan="2"><kbd>Space</kbd></td></tr>
         <tr><td>Grid lines</td><td colspan="2"><kbd>G</kbd></td></tr>
+        <tr><td>Music</td><td colspan="2"><kbd>M</kbd> turns it on or off. Change songs and set the volumes in the menu</td></tr>
         <tr><td>Demolish selected</td><td colspan="2"><kbd>Delete</kbd></td></tr>
       </table>
       <h3>Tools</h3>

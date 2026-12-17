@@ -14,7 +14,7 @@ const RECT_TOOL_COLORS = {
 };
 
 function loadSettings() {
-  const defaults = { sound: true, grid: false, dayNight: true, minimap: true, fires: true };
+  const defaults = { sound: true, sfxLevel: 75, music: true, musicLevel: 50, musicTrack: 0, grid: false, dayNight: true, minimap: true, fires: true };
   try {
     return Object.assign(defaults, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
   } catch (e) {
@@ -105,6 +105,8 @@ class Game {
     this.fires = new Fires(this);
     this.sfx = new Sfx();
     this.sfx.enabled = this.settings.sound;
+    this.sfx.volume = volumeGain(this.settings.sfxLevel);
+    this.music = new Music(this);
     this.renderer = new Renderer(this.canvas, this);
 
     const loaded = this.loadGame();
@@ -239,14 +241,33 @@ class Game {
 
   setSetting(key, value) {
     this.settings[key] = value;
-    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings)); } catch (e) { /* storage unavailable */ }
+    this.saveSettings();
     if (key === 'sound') this.sfx.enabled = value;
+    if (key === 'music') this.music.setEnabled(value);
     if (key === 'fires' && !value && this.fires) this.fires.extinguishAll();
     this.ui.applySettings();
     this.ui.update();
   }
 
+  saveSettings() {
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings)); } catch (e) { /* storage unavailable */ }
+  }
+
   toggleSetting(key) { this.setSetting(key, !this.settings[key]); }
+
+  toggleMusic() {
+    this.toggleSetting('music');
+    this.ui.toast(this.settings.music ? `Music on: ${this.music.name}` : 'Music off');
+  }
+
+  // key: 'sfxLevel' or 'musicLevel'; percent: 0 to 100 (see volumeGain).
+  setVolume(key, percent, save) {
+    const p = clamp(Math.round(+percent) || 0, 0, 100);
+    this.settings[key] = p;
+    if (key === 'sfxLevel') this.sfx.setVolume(volumeGain(p));
+    else this.music.setVolume(volumeGain(p));
+    if (save) this.saveSettings();
+  }
 
   setSpeed(i) {
     this.speedIndex = clamp(i, 0, SPEEDS.length - 1);
@@ -658,6 +679,7 @@ class Game {
   update(dt) {
     this.clock += dt;
     this.input.update(dt);
+    this.music.update(dt);
     const speed = this.modalOpen ? 0 : SPEEDS[this.speedIndex];
     const gameDt = dt * speed;
     if (speed > 0) {
